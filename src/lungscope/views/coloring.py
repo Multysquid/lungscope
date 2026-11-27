@@ -145,6 +145,32 @@ class Part:
     kwargs: dict
 
 
+def lookup(spec: ColorSpec) -> dict:
+    """How a coloring with values maps them to colors, as ``add_mesh`` keyword arguments.
+
+    Integer classes get one color each, centered on their value; other values run through
+    COLORMAP over their range (lo, hi), or over (lo, lo + 1) if no element has a value.
+    """
+    if spec.n_classes:
+        clim = (spec.lo - 0.5, spec.lo + spec.n_classes - 0.5)
+        return {"cmap": spec.class_colors, "n_colors": spec.n_classes, "clim": clim}
+    return {"cmap": COLORMAP, "clim": (spec.lo, spec.hi if spec.hi > spec.lo else spec.lo + 1.0)}
+
+
+def lookup_table(cmap, clim: tuple[float, float], n_colors: int = 256) -> pv.LookupTable:
+    """The lookup table that ``add_mesh`` makes of ``cmap``, ``n_colors`` and ``clim``; NaN is gray.
+
+    For geometry that keeps its actors while the coloring changes: ``lookup_table(**lookup(spec))``
+    colors as ``color_parts`` does, ``field_lookup(field)`` as ``field_style`` does.
+    """
+    return pv.LookupTable(cmap, n_values=n_colors, scalar_range=clim, nan_color=NOT_DEFINED_COLOR)
+
+
+def point_values(spec: ColorSpec, element: np.ndarray) -> np.ndarray:
+    """A coloring's values at points given by their element, as a new array; NaN where it is not defined."""
+    return np.where(spec.undefined, np.nan, spec.values)[element]
+
+
 def color_parts(spec: ColorSpec, geometry: pv.PolyData | None) -> list[Part]:
     """Split a piece of geometry into a colored part and a gray (not defined) part."""
     style = {"smooth_shading": True, "show_scalar_bar": False}
@@ -158,12 +184,7 @@ def color_parts(spec: ColorSpec, geometry: pv.PolyData | None) -> list[Part]:
     if shown.any():
         part = surface(geometry.extract_cells(np.flatnonzero(shown)))
         part_values = spec.values[np.asarray(part.cell_data["element_index"])]
-        if spec.n_classes:
-            clim = (spec.lo - 0.5, spec.lo + spec.n_classes - 0.5)
-            kwargs = {"cmap": spec.class_colors, "n_colors": spec.n_classes, "clim": clim}
-        else:
-            kwargs = {"cmap": COLORMAP, "clim": (spec.lo, spec.hi)}
-        parts.append(Part(part, {**style, "scalars": part_values, "preference": "cell", **kwargs}))
+        parts.append(Part(part, {**style, "scalars": part_values, "preference": "cell", **lookup(spec)}))
     if not shown.all():
         rest = surface(geometry.extract_cells(np.flatnonzero(~shown)))
         parts.append(Part(rest, {**style, "color": NOT_DEFINED_COLOR}))
@@ -256,6 +277,11 @@ def field_style(field: EndField) -> dict:
         "smooth_shading": True,
         "show_scalar_bar": False,
     }
+
+
+def field_lookup(field: EndField) -> pv.LookupTable:
+    """The lookup table of a field: its colormap over its fixed range, gray for NaN (as field_style)."""
+    return lookup_table(field.cmap, _field_range(field))
 
 
 def field_legend(field: EndField) -> dict | None:

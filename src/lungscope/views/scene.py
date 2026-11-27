@@ -3,6 +3,11 @@
 ``LungScene`` holds the PyVista plotter and draws the scene for the selections the app hands
 it: the coloring (``show``), the time step (``paint``), which parts are visible, and which
 element a click hits (``element_at``). ``add_scene_view`` puts the scene into the page.
+
+A large tree is drawn as an overview (see ``overview``) whose actors are made once: a new
+coloring or time step only gives them new values and a new lookup table, so their points,
+normals and cells stay the same objects, and the browser view gets only the new values. A
+smaller tree is drawn whole, and a new coloring makes its actors anew.
 """
 
 from collections.abc import Sequence
@@ -17,6 +22,7 @@ from lungscope.views.coloring import (
     COLORMAP,
     DIVERGING_COLORMAP,
     FIELD_ARRAY,
+    SOLID_COLOR,
     UNCERTAINTY_COLORMAP,
     EndField,
     color_legend,
@@ -26,7 +32,11 @@ from lungscope.views.coloring import (
     element_positions,
     end_field_values,
     field_legend,
+    field_lookup,
     field_style,
+    lookup,
+    lookup_table,
+    point_values,
 )
 from lungscope.views.geometry import build_geometry, unit_mask
 from lungscope.views.lung_shape import (
@@ -37,6 +47,7 @@ from lungscope.views.lung_shape import (
     front_view,
     lung_surface,
 )
+from lungscope.views.overview import LINE_WIDTH, POINT_SIZE, build_overview, is_large
 from lungscope.views.picking import ElementPicker, click_ray
 from lungscope.views.rendering import images_only_in_server_rendering
 
@@ -44,6 +55,11 @@ BACKGROUND = "#fcfcfb"
 DEFAULT_COLOR_BY = "generation"
 CONSTANT, CHANGING, UNCERTAIN = "Constant over time", "Changing over time", "Uncertain and changing over time"
 DRAG = 5  # pixels: a pointer that moved further between press and release rotated the view
+OVERVIEW_PARTS = (  # the parts of an overview: group (for the visibility switches), name, add_mesh style
+    ("airways", "tubes", {"smooth_shading": True}),  # with the normals that build_overview computed
+    ("airways", "lines", {"line_width": LINE_WIDTH, "lighting": False}),
+    ("units", "dots", {"point_size": POINT_SIZE, "lighting": False}),
+)
 
 
 class LungScene:
@@ -53,7 +69,9 @@ class LungScene:
     (output times in s) and ``quantities`` (values per element and time, in entity order) come
     from a study; quantities are only offered with at least two output times. ``lung`` is the
     lung surface around the tree in mesh coordinates, e.g. ``lobe_surface`` of lobe masks;
-    without it, the illustrative lung of ``lung_surface`` is drawn. The scene starts colored by
+    without it, the illustrative lung of ``lung_surface`` is drawn. ``overview`` tells whether the
+    tree is drawn as an overview (``build_overview``, for a mesh of LINE cells) or whole; by
+    default a large tree (``is_large``) is drawn as an overview. The scene starts colored by
     DEFAULT_COLOR_BY (or the first choice), seen from the front.
     """
 
@@ -63,11 +81,12 @@ class LungScene:
         times: Sequence[float] | np.ndarray | None = None,
         quantities: Sequence[TimeQuantity] = (),
         lung: pv.PolyData | None = None,
+        overview: bool | None = None,
     ) -> None:
         self.mesh = mesh
         self.times = np.zeros(0) if times is None else np.asarray(times, dtype=float)
         self.units = unit_mask(mesh)  # which elements are terminal units
-        tree = analyse_tree(mesh)  # once, for the front view and the illustrative lung; None if no tree
+        tree = analyse_tree(mesh)  # once, for the front view, the lung and the overview; None if no tree
         over_time = len(self.times) > 1
         self.fields = {q.name: _field(q, self.units) for q in quantities} if over_time else {}
         # the quantities that carry every run's values, for the plot of one element
@@ -80,20 +99,34 @@ class LungScene:
                 {"title": CHANGING, "items": [q.name for q in quantities if not q.uncertain]},
                 {"title": UNCERTAIN, "items": [q.name for q in quantities if q.uncertain]},
             ]
-        geometry = build_geometry(mesh)
-        self.pieces = (("airways", geometry.airways), ("units", geometry.units))
-        self.has_units = geometry.units is not None
+        if overview is None:
+            overview = is_large(mesh)
+        self.overview = build_overview(mesh, tree) if overview else None  # None: the tree is drawn whole
+        if self.overview is None:
+            geometry = build_geometry(mesh)
+            self.pieces = (("airways", geometry.airways), ("units", geometry.units))
+            self.has_units = geometry.units is not None
+            self.picker = ElementPicker(dict(self.pieces)) if self.charted else None
+        else:
+            self.pieces = ()  # the overview's parts are drawn once, by _add_overview
+            self.has_units = self.overview.dots is not None
+            # For now a click finds only the tubes: a line of sight crosses no line or dot.
+            tubes = self.overview.tubes
+            self.picker = ElementPicker({"airways": tubes.mesh if tubes else None}) if self.charted else None
         self.units_visible = self.has_units
-        self.picker = ElementPicker(dict(self.pieces)) if self.charted else None
 
         self.plotter = pv.Plotter(off_screen=True)
         self.plotter.set_background(BACKGROUND)
         # No depth peeling: on the CPU renderer (llvmpipe) it drops translucent surfaces such as the
         # lung entirely, and the light, uniform lung surfaces do not need it.
         self._actors = {"airways": [], "units": []}
-        self._painted = []  # parts colored by a field: (actor, drawn mesh, element and position per point)
+        # parts colored point by point: (actor, drawn mesh, element and position per point); the
+        # overview's parts, or those of a tree drawn whole that a field colors
+        self._painted = []
         self._field = None
         self._step = 0
+        if self.overview is not None:
+            self._add_overview()
         self.color_by = DEFAULT_COLOR_BY if DEFAULT_COLOR_BY in self.options else self.options[0]
         self.legend = self.show(self.color_by)
         self.lung_actor = None
@@ -115,8 +148,11 @@ class LungScene:
     def show(self, name: str) -> dict | None:
         """Color the airways and terminal units by one "Color by" choice; returns its legend.
 
-        A quantity over time is drawn at the current time step (see ``paint``).
+        A quantity over time is drawn at the current time step (see ``paint``). The overview of a
+        large tree keeps its actors (see ``_recolor``).
         """
+        if self.overview is not None:
+            return self._recolor(name)
         for group in self._actors.values():
             for actor in group:
                 self.plotter.remove_actor(actor, render=False)
@@ -190,6 +226,61 @@ class LungScene:
         if group == "units":
             actor.SetVisibility(self.units_visible)
         self._actors[group].append(actor)
+
+    def _add_overview(self) -> None:
+        """Add an actor for each part of the overview, once; a coloring only changes their values.
+
+        Every part draws its point array FIELD_ARRAY. The tubes are smooth-shaded with the normals
+        that build_overview computed: add_mesh draws a copy of them, which becomes the mapper's
+        input, so that a new array set on it reaches the drawing. Lines and dots have no normals
+        and are not lit. Empty parts are None and get no actor.
+        """
+        for group, name, style in OVERVIEW_PARTS:
+            part = getattr(self.overview, name)
+            if part is None:
+                continue
+            mesh = part.mesh.copy(deep=False)  # the same points, normals and cells; the values go on the copy
+            mesh.point_data[FIELD_ARRAY] = np.zeros(mesh.n_points)
+            actor = self.plotter.add_mesh(
+                mesh, scalars=FIELD_ARRAY, preference="point", show_scalar_bar=False, render=False, **style
+            )
+            actor.prop.color = SOLID_COLOR  # drawn while the solid color turns the values off
+            drawn = actor.mapper.dataset
+            actor.mapper.dataset = drawn
+            self._painted.append((actor, drawn, part.element, part.position))
+            self._add(group, actor)
+
+    def _recolor(self, name: str) -> dict | None:
+        """``show`` for the overview: its actors stay, and get new values and a new lookup table.
+
+        The values per point (FIELD_ARRAY) and the lookup table color as a tree drawn whole is
+        colored: a field as ``field_style`` does (see ``paint``), a constant coloring as
+        ``color_parts`` does, from each element's value, with NaN (gray) where it is not defined.
+        The solid color turns the values off.
+        """
+        self.color_by = name
+        self._field = self.fields.get(name)
+        if self._field is not None:
+            self._map_values(field_lookup(self._field))
+            self.paint(self._step)
+            return field_legend(self._field)
+        spec = color_spec(self.mesh, name)
+        if spec.values is None:
+            for actor, *_ in self._painted:
+                actor.mapper.scalar_visibility = False
+            return color_legend(spec)
+        self._map_values(lookup_table(**lookup(spec)))
+        for actor, drawn, element, _ in self._painted:
+            drawn.point_data[FIELD_ARRAY] = point_values(spec, element)
+            actor.mapper.Update()
+        return color_legend(spec)
+
+    def _map_values(self, table: pv.LookupTable) -> None:
+        """Color the overview's parts by their values, through ``table`` over its range."""
+        for actor, *_ in self._painted:
+            actor.mapper.lookup_table = table
+            actor.mapper.scalar_range = table.scalar_range
+            actor.mapper.scalar_visibility = True
 
     def _front_camera(self, tree: Tree | None) -> None:
         """Set and fit the camera: upright, seen from the front, trachea up, right lung on the left.

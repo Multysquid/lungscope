@@ -5,6 +5,17 @@ import pytest
 import pyvista as pv
 from conftest import binary_tree
 
+from lungscope.analysis import TimeQuantity
+from lungscope.views.coloring import (
+    FIELD_ARRAY,
+    NOT_DEFINED_COLOR,
+    SOLID_COLOR,
+    color_legend,
+    color_spec,
+    end_field_values,
+    field_legend,
+    lookup,
+)
 from lungscope.views.geometry import mesh_nodes, tube_radii, unit_centres
 from lungscope.views.lung_shape import analyse_tree
 from lungscope.views.overview import (
@@ -15,9 +26,11 @@ from lungscope.views.overview import (
     is_large,
     tube_order,
 )
+from lungscope.views.scene import LungScene
 
 TUBE_POINTS = 96  # a capped tube of 24 sides: a ring of points at each end for its side, one for each cap
 SPHERE_POINTS = 162  # a joint sphere of 16 x 12: 16 points on each of 10 rings, and the poles
+WITHOUT_VALUES = [5, 2046, 2047]  # binary_tree(11): a tube airway, the thinnest airway (a line), a terminal unit
 
 
 def chain(count: int, cell_type=pv.CellType.LINE) -> pv.UnstructuredGrid:
@@ -136,3 +149,122 @@ def test_empty_parts_are_none():
     without_units = binary_tree(11)
     del without_units.cell_data["v0"]
     assert build_overview(without_units).dots is None
+
+
+def large_scene() -> LungScene:
+    """The scene of binary_tree(11) with a pressure over 3 time steps, and cell arrays as in 4C's input.
+
+    block_id tells airways (1) from terminal units (2), so radius is not defined on the terminal
+    units; lobe has three classes, and none on the terminal units. The pressure has values of
+    both signs, and none on the elements WITHOUT_VALUES.
+    """
+    mesh = binary_tree(11)
+    units = np.asarray(mesh.cell_data["v0"]) > 0
+    mesh.cell_data["block_id"] = np.where(units, 2, 1)
+    mesh.cell_data["lobe"] = np.where(units, np.nan, np.arange(mesh.n_cells) % 3)
+    rng = np.random.default_rng(0)
+    start = rng.normal(0.0, 10.0, (3, mesh.n_cells))
+    end = start + rng.normal(0.0, 1.0, start.shape)
+    start[:, WITHOUT_VALUES] = end[:, WITHOUT_VALUES] = np.nan
+    pressure = TimeQuantity("pressure (mean)", "pressure [Pa]", start, end, signed=True, unit="Pa")
+    return LungScene(mesh, times=[0.1, 0.2, 0.3], quantities=[pressure])
+
+
+def made_by_add_mesh(**kwargs) -> pv.LookupTable:
+    """The lookup table that add_mesh makes of its keyword arguments, as for a tree drawn whole."""
+    sphere = pv.Sphere()
+    actor = pv.Plotter(off_screen=True).add_mesh(sphere, scalars=np.zeros(sphere.n_points), **kwargs)
+    return actor.mapper.lookup_table
+
+
+def value_arrays(scene: LungScene) -> list:
+    """The value array (FIELD_ARRAY) that each part of the overview draws, as vtk objects."""
+    return [drawn.GetPointData().GetArray(FIELD_ARRAY) for _, drawn, *_ in scene._painted]
+
+
+def shapes(scene: LungScene) -> list:
+    """What the parts of the overview draw their values on, as vtk objects: points, normals and cells."""
+    found = []
+    for _, drawn, *_ in scene._painted:
+        found += [drawn.GetPoints().GetData(), drawn.GetPointData().GetNormals()]
+        found += [drawn.GetPolys(), drawn.GetLines(), drawn.GetVerts()]
+    return found
+
+
+def test_the_overview_keeps_its_actors_through_every_coloring():
+    scene = large_scene()
+    assert scene.overview is not None and is_large(scene.mesh)
+    tubes, lines, dots = (actor for actor, *_ in scene._painted)
+    assert scene._actors == {"airways": [tubes, lines], "units": [dots]}  # the terminal units switch: the dots
+    actors = list(scene.plotter.renderer.actors.values())
+    assert len(actors) == 4  # the three parts and the lung
+    kept = shapes(scene)
+    assert kept[1] is not None  # the tubes' normals, for smooth shading
+    for name in ("radius", "lobe", "pressure (mean)", "Solid color", "generation", "pressure (mean)", "radius"):
+        before = value_arrays(scene)
+        legend = scene.show(name)
+        assert all(a is b for a, b in zip(scene.plotter.renderer.actors.values(), actors, strict=True))
+        if name == "Solid color":
+            assert legend is None
+            for actor, *_ in scene._painted:
+                assert not actor.mapper.scalar_visibility and actor.prop.color == SOLID_COLOR
+            continue
+        tables = [actor.mapper.lookup_table for actor, *_ in scene._painted]
+        assert tables[0] is tables[1] is tables[2]  # one lookup table for the three parts
+        field = scene.fields.get(name)
+        if field is not None:
+            assert legend == field_legend(field)
+            reference = made_by_add_mesh(cmap=field.cmap, clim=(field.lo, field.hi))
+        else:
+            spec = color_spec(scene.mesh, name)
+            assert legend == color_legend(spec)
+            reference = made_by_add_mesh(**lookup(spec))  # as color_parts colors a tree drawn whole
+            assert tables[0].n_values == (spec.n_classes or 256)
+            for _, drawn, element, _ in scene._painted:  # each element's value, NaN where it is not defined
+                expected = np.where(spec.undefined, np.nan, spec.values)[element]
+                np.testing.assert_array_equal(drawn.point_data[FIELD_ARRAY], expected)
+        np.testing.assert_array_equal(tables[0].values, reference.values)
+        assert tables[0].scalar_range == reference.scalar_range
+        assert tables[0].nan_color == NOT_DEFINED_COLOR
+        for actor, *_ in scene._painted:
+            assert actor.mapper.scalar_visibility and actor.mapper.scalar_range == reference.scalar_range
+        # new arrays, which the browser gets anew; nothing else is new
+        assert all(new is not old for new, old in zip(value_arrays(scene), before, strict=True))
+        assert all(a is b for a, b in zip(shapes(scene), kept, strict=True))
+    assert np.isnan(dots.mapper.dataset.point_data[FIELD_ARRAY]).all()  # no radius on the terminal units
+
+
+def test_the_overview_draws_a_quantity_from_its_first_end_to_its_last():
+    scene = large_scene()
+    tube, line, unit = WITHOUT_VALUES
+    assert scene.overview.is_tube[tube] and not scene.overview.is_tube[line] and scene.units[unit]
+    scene.show("pressure (mean)")
+    field = scene.fields["pressure (mean)"]
+    (_, tubes, *tube_points), (_, lines, line_element, _), (_, dots, dot_element, _) = scene._painted
+    for step in (0, 2):
+        before = value_arrays(scene)
+        scene.paint(step)
+        assert all(new is not old for new, old in zip(value_arrays(scene), before, strict=True))
+        start, end = field.start[step], field.end[step]
+        values = np.asarray(lines.point_data[FIELD_ARRAY])
+        np.testing.assert_array_equal(values[0::2], start[line_element[0::2]])  # exactly p_1 at the first end
+        np.testing.assert_array_equal(values[1::2], end[line_element[1::2]])  # and p_2 at the last one
+        np.testing.assert_array_equal(dots.point_data[FIELD_ARRAY], start[dot_element])  # a unit's entrance value
+        np.testing.assert_array_equal(tubes.point_data[FIELD_ARRAY], end_field_values(field, step, *tube_points))
+        for drawn, element in ((tubes, tube_points[0]), (lines, line_element), (dots, dot_element)):
+            without = np.isin(element, WITHOUT_VALUES)
+            assert without.any()
+            assert np.isnan(drawn.point_data[FIELD_ARRAY][without]).all()  # drawn gray
+            assert np.isfinite(drawn.point_data[FIELD_ARRAY][~without]).all()
+
+
+def test_a_large_tree_without_lines_and_a_small_one_as_an_overview():
+    mesh = binary_tree(10, units=3)  # more than 2,000 elements, but only 1,023 airways: all of them tubes
+    scene = LungScene(mesh)
+    assert scene.overview.lines is None
+    tubes, dots = (actor for actor, *_ in scene._painted)
+    assert scene._actors == {"airways": [tubes], "units": [dots]}
+    assert scene.show("radius")["title"] == "radius"
+    small = LungScene(binary_tree(4), overview=True)  # 15 airways, all of them tubes
+    assert small.overview.lines is None and len(small._painted) == 2
+    assert LungScene(binary_tree(4)).overview is None  # drawn whole by default

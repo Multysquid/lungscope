@@ -114,6 +114,15 @@ def test_scene_colors_paints_and_picks(tree):
     assert not scene.changes_over_time
 
 
+def test_small_trees_are_drawn_whole(tree):
+    for mesh in (tree, binary_tree(4)):  # 2 and 23 elements
+        scene = LungScene(mesh)
+        assert scene.overview is None
+        geometry = build_geometry(mesh)
+        for group, piece in (("airways", geometry.airways), ("units", geometry.units)):
+            assert sum(actor.mapper.dataset.n_points for actor in scene._actors[group]) == piece.n_points
+
+
 def test_scene_without_quantities_has_nothing_to_pick(tree):
     scene = LungScene(tree)
     assert scene.groups == [{"title": "Constant over time", "items": ["Solid color", "radius", "v0"]}]

@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import pyvista as pv
 import xarray as xr
+from conftest import binary_tree
 from trame.app import get_server
 
 from lungscope.analysis import time_quantities
@@ -20,6 +21,7 @@ from lungscope.views.coloring import FIELD_ARRAY, end_field_values
 
 THROUGH_AIRWAY_1 = {"mode": "local", "ray": [[2.5, -50, -12.5], [2.5, 50, -12.5]]}  # (0,0,-10)-(5,0,-15)
 THROUGH_UNIT_3 = {"mode": "local", "ray": [[6.5, -50, -16.5], [6.5, 50, -16.5]]}  # (5,0,-15)-(7,0,-17)
+THROUGH_TRACHEA = {"mode": "local", "ray": [[-50, 0, -5], [50, 0, -5]]}  # binary_tree: (0,0,0)-(0,0,-10), radius 1
 
 
 def tiny_study() -> xr.Dataset:
@@ -49,6 +51,31 @@ def tiny_study() -> xr.Dataset:
             "generation": ("entity", [0, 1, 1, -1, -1]),
             "radius": ("entity", [2.0, 1.5, 1.4, 0.0, 0.0]),
             "v0": ("entity", [0.0, 0.0, 0.0, 1000.0, 1000.0]),
+        },
+    )
+    study["p_1"].attrs["units"] = study["p_2"].attrs["units"] = "Pa"
+    return study
+
+
+def tree_study(depth: int = 11) -> xr.Dataset:
+    """2 runs x 3 times on binary_tree(depth), like tiny_study; depth 11 gives 3,071 elements."""
+    mesh = binary_tree(depth)
+    ends = np.asarray(mesh.points)[np.asarray(mesh.cell_connectivity).reshape(-1, 2)]
+    count = mesh.n_cells
+    p_1 = 100 + np.random.default_rng(0).normal(0, 0.01, (2, 3, count))
+    dims = ("realization", "time", "entity")
+    v0 = np.asarray(mesh.cell_data["v0"])
+    study = xr.Dataset(
+        {"p_1": (dims, p_1), "p_2": (dims, p_1 - 0.1)},
+        coords={
+            "realization": [0, 1],
+            "time": [0.1, 0.2, 0.3],
+            "entity": np.arange(count),
+            "endpoints": (("entity", "end", "xyz"), ends),
+            "block_id": ("entity", np.where(v0 > 0, 2, 1)),
+            "generation": ("entity", np.asarray(mesh.cell_data["generation"])),
+            "radius": ("entity", np.asarray(mesh.cell_data["radius"])),
+            "v0": ("entity", v0),
         },
     )
     study["p_1"].attrs["units"] = study["p_2"].attrs["units"] = "Pa"
@@ -167,6 +194,30 @@ def test_time_step_recolors_and_switches_hide():
     assert scene.has_lung
     send(state, show_lung=False)
     assert not scene.lung_actor.GetVisibility()
+
+
+def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
+    assert viewer("test_large_small", started=False)[1].overview is None  # tiny_study is drawn whole
+    server = get_server("test_large", client_type="vue3")
+    study = tree_study()
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    build_viewer(server, scene, "tree (2 samples)")
+    server.state.ready()
+    state = server.state
+    assert scene.overview is not None
+    actors = list(scene.plotter.renderer.actors.values())
+    assert len(actors) == 4  # tubes, lines, dots and the lung
+    send(state, color_by="pressure (mean)")
+    send(state, time_index=2)
+    for got, (_, _, element, position) in zip(drawn(scene), scene._painted, strict=True):
+        np.testing.assert_allclose(got, end_field_values(scene.fields["pressure (mean)"], 2, element, position))
+    send(state, color_by="radius")
+    assert state.legend["title"] == "radius"
+    assert all(a is b for a, b in zip(scene.plotter.renderer.actors.values(), actors, strict=True))
+    click(server, THROUGH_TRACHEA)
+    assert state.pick["title"] == "Airway 0 · generation 0"
+    send(state, show_units=False)
+    assert not any(actor.GetVisibility() for actor in scene._actors["units"])
 
 
 def test_playback_runs_to_the_last_step_and_stops():
