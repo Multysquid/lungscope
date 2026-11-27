@@ -10,16 +10,18 @@ import pytest
 import pyvista as pv
 
 
-def binary_tree(depth: int) -> pv.UnstructuredGrid:
-    """An airway tree of ``depth`` generations that branch in two, a terminal unit after each last airway.
+def binary_tree(depth: int, units: int = 1) -> pv.UnstructuredGrid:
+    """An airway tree of ``depth`` generations that branch in two, with terminal units after the last ones.
 
-    Depth d gives 2**d - 1 airways (generation 0, the trachea, to d - 1) and 2**(d - 1) terminal
-    units: depth 11 gives 2,047 airways and 1,024 units. The trachea runs down from the inlet at
+    Depth d gives 2**d - 1 airways (generation 0, the trachea, to d - 1) and ``units`` terminal
+    units on each of the 2**(d - 1) last airways: depth 11 gives 2,047 airways and 1,024 units,
+    depth 10 with 3 units 1,023 airways and 1,536 units. The trachea runs down from the inlet at
     the origin. Each airway is 0.8 times as long as its parent; the first child turns by 35
     degrees and is 0.8 times as thick, the second by 45 degrees and 0.7 times as thick, and each
-    bifurcation's plane is turned by 90 degrees from its parent's, as in a lung. The elements
-    are in generation order, the terminal units last; cells carry ``radius`` (zero on the units,
-    as in 4C's input), ``v0`` (on the units only) and ``generation`` (-1 on the units).
+    bifurcation's plane is turned by 90 degrees from its parent's, as in a lung. Several terminal
+    units on one airway fan out by 30 degrees in its bifurcation plane. The elements are in
+    generation order, the terminal units last; cells carry ``radius`` (zero on the units, as in
+    4C's input), ``v0`` (on the units only) and ``generation`` (-1 on the units).
     """
     points, cells, radius, generation = [np.zeros(3)], [], [], []
 
@@ -44,8 +46,11 @@ def binary_tree(depth: int) -> pv.UnstructuredGrid:
                 children.append((end, child, side, 0.8 * length, scale * thickness))
         tips = children
     airways = len(cells)
-    for node, direction, _, length, _ in tips:
-        add(node, points[node] + 0.3 * length * direction, 0.0, -1)
+    for node, direction, normal, length, _ in tips:
+        side = np.cross(normal, direction)
+        for k in range(units):
+            turn = np.radians(30.0 * (k - (units - 1) / 2))
+            add(node, points[node] + 0.3 * length * (np.cos(turn) * direction + np.sin(turn) * side), 0.0, -1)
     count = len(cells)
     connectivity = np.column_stack([np.full(count, 2), cells]).ravel()
     mesh = pv.UnstructuredGrid(connectivity, np.full(count, pv.CellType.LINE, dtype=np.uint8), np.array(points))
