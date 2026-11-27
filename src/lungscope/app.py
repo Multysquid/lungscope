@@ -198,14 +198,15 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     state.pick_modes = ["click"] if charted else []
     state.pick_from = [0, 0]  # where the pointer went down in the 3D view
     state.pick_moved = False  # whether it moved from there before it came up (a drag)
+    state.pick_at = None  # where it came up: [x, y, width, height] in the view (see add_scene_view)
     popup = {"key": None, "chart": None}  # the chart shown: for which element and quantity
 
     @server.trigger("click_element")
-    def on_click(event=None, moved=False, *_) -> None:
+    def on_click(event=None, moved=False, at=None, *_) -> None:
         """A click in the 3D view that ended no drag: show the element under it in the popup."""
         if moved:
             return
-        element = scene.element_at(event)
+        element = scene.element_at(event, at)
         if element is not None:
             state.pick_element = element
 

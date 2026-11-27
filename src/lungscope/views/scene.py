@@ -6,8 +6,9 @@ element a click hits (``element_at``). ``add_scene_view`` puts the scene into th
 
 A large tree is drawn as an overview (see ``overview``) whose actors are made once: a new
 coloring or time step only gives them new values and a new lookup table, so their points,
-normals and cells stay the same objects, and the browser view gets only the new values. A
-smaller tree is drawn whole, and a new coloring makes its actors anew.
+normals and cells stay the same objects, and the browser view gets only the new values. Its lines
+and dots are too thin to be hit by a line of sight, so a click on it is picked in pixels of the
+view (see ``picking``). A smaller tree is drawn whole, and a new coloring makes its actors anew.
 """
 
 from collections.abc import Sequence
@@ -48,13 +49,23 @@ from lungscope.views.lung_shape import (
     lung_surface,
 )
 from lungscope.views.overview import LINE_WIDTH, POINT_SIZE, build_overview, is_large
-from lungscope.views.picking import ElementPicker, click_ray
+from lungscope.views.picking import (
+    ElementPicker,
+    TreePicker,
+    camera_ray,
+    click_ray,
+    pixel_sizes,
+)
 from lungscope.views.rendering import images_only_in_server_rendering
 
 BACKGROUND = "#fcfcfb"
 DEFAULT_COLOR_BY = "generation"
 CONSTANT, CHANGING, UNCERTAIN = "Constant over time", "Changing over time", "Uncertain and changing over time"
 DRAG = 5  # pixels: a pointer that moved further between press and release rotated the view
+POINTER_IN_VIEW = (  # where a pointer event is in the view: CSS pixels from its top left, and the view's size
+    "(box => [$event.clientX - box.left, $event.clientY - box.top, box.width, box.height])"
+    "($event.currentTarget.getBoundingClientRect())"
+)
 OVERVIEW_PARTS = (  # the parts of an overview: group (for the visibility switches), name, add_mesh style
     ("airways", "tubes", {"smooth_shading": True}),  # with the normals that build_overview computed
     ("airways", "lines", {"line_width": LINE_WIDTH, "lighting": False}),
@@ -110,9 +121,7 @@ class LungScene:
         else:
             self.pieces = ()  # the overview's parts are drawn once, by _add_overview
             self.has_units = self.overview.dots is not None
-            # For now a click finds only the tubes: a line of sight crosses no line or dot.
-            tubes = self.overview.tubes
-            self.picker = ElementPicker({"airways": tubes.mesh if tubes else None}) if self.charted else None
+            self.picker = TreePicker.of(self.overview) if self.charted else None
         self.units_visible = self.has_units
 
         self.plotter = pv.Plotter(off_screen=True)
@@ -205,22 +214,55 @@ class LungScene:
         if self.lung_actor is not None:
             self.lung_actor.SetVisibility(bool(visible))
 
-    def element_at(self, event) -> int | None:
-        """The element a click event of the scene view hits; None if it hits none.
+    def element_at(self, event, at=None) -> int | None:
+        """The element a click of the scene view hits; None if it hits none.
 
-        Only the visible parts can be hit, and the lung surface never hides an element. Without
+        ``event`` is the view's click event and ``at`` where the pointer was: [x, y, width, height],
+        in CSS pixels from the view's top left, and the view's size (see ``add_scene_view``). Only
+        the visible parts can be hit, and the lung surface never hides an element. Without
         quantities to plot there is nothing to pick.
+
+        A tree drawn whole is hit where the event's line of sight meets its drawn cells. The
+        overview of a large tree is picked in pixels of the view (``TreePicker``), so that its thin
+        lines and dots can be hit too: along the event's line of sight when the browser drew
+        something under the pointer, or in server rendering; along the line of sight through
+        ``at`` from the server's camera, which follows the browser's, when it drew nothing there
+        (event None).
         """
-        if self.picker is None or not isinstance(event, dict):
+        if self.picker is None:
+            return None
+        parts = ["airways", "units"] if self.units_visible else ["airways"]
+        if self.overview is not None:
+            sight = self._line_of_sight(event, at)
+            if sight is None:
+                return None
+            near, far, pixel = sight
+            return self.picker.pick(near, far, parts, pixel)
+        if not isinstance(event, dict):
             return None
         ray = click_ray(event, self.plotter)
         if ray is None:
             return None
-        return self.picker.pick(*ray, ["airways", "units"] if self.units_visible else ["airways"])
+        return self.picker.pick(*ray, parts)
 
     def update_view(self) -> None:
         """Send the changed scene to the browser; the server renders an image only in server rendering."""
         get_viewer(self.plotter).update()
+
+    def _line_of_sight(self, event, at) -> tuple | None:
+        """A click's line of sight through the overview (near and far end) and the size of a pixel
+        at either end (``pixel_sizes``); None if the click tells neither."""
+        view = _view_point(at)
+        # The server renders no image in local rendering, and its camera follows the browser's
+        # without its clipping range: fit that around what is drawn, as the browser does.
+        self.plotter.renderer.ResetCameraClippingRange()
+        ray = click_ray(event, self.plotter) if isinstance(event, dict) else None
+        if ray is None and view is not None:
+            ray = camera_ray(self.plotter.camera, *view)
+        if ray is None:
+            return None
+        height = view[3] if view is not None else self.plotter.render_window.GetSize()[1]
+        return (*ray, pixel_sizes(self.plotter.camera, *ray, height))
 
     def _add(self, group: str, actor) -> None:
         if group == "units":
@@ -303,13 +345,14 @@ class LungScene:
 def add_scene_view(scene: LungScene, click) -> None:
     """The scene's view in the page, rendered in the browser.
 
-    ``click`` is called with (event, moved) for every click: the view's event (for
-    ``LungScene.element_at``) and whether the pointer moved more than DRAG pixels between press
-    and release. A drag that rotates the view ends with a click too, so the pointer's way is
-    noted in the capture phase, before the view handles the events. The page's state needs
-    ``pick_modes`` (["click"] to report clicks), ``pick_from`` and ``pick_moved``. The server
-    renders images of the view only while the view's menu switches it to server rendering (see
-    ``rendering``).
+    ``click`` is called with (event, moved, at) for every click: the view's event, whether the
+    pointer moved more than DRAG pixels between press and release, and where it was released:
+    [x, y, width, height], in CSS pixels from the view's top left, and the view's size (the
+    event and ``at`` are for ``LungScene.element_at``). A drag that rotates the view ends with a
+    click too, so the pointer's way is noted in the capture phase, before the view handles the
+    events. The page's state needs ``pick_modes`` (["click"] to report clicks), ``pick_from``,
+    ``pick_moved`` and ``pick_at``. The server renders images of the view only while the view's
+    menu switches it to server rendering (see ``rendering``).
     """
     with html.Div(
         style="width: 100%; height: 100%",
@@ -317,7 +360,7 @@ def add_scene_view(scene: LungScene, click) -> None:
             '@pointerdown.capture="pick_from = [$event.clientX, $event.clientY]"',
             (
                 '@pointerup.capture="pick_moved = Math.hypot($event.clientX - pick_from[0], '
-                f'$event.clientY - pick_from[1]) > {DRAG}"'
+                f'$event.clientY - pick_from[1]) > {DRAG}; pick_at = {POINTER_IN_VIEW}"'
             ),
         ],
     ) as container:
@@ -331,10 +374,19 @@ def add_scene_view(scene: LungScene, click) -> None:
             default_server_rendering=False,
             disable_auto_switch=True,
             picking_modes=("pick_modes",),
-            click=(click, "[$event, pick_moved]"),
+            click=(click, "[$event, pick_moved, pick_at]"),
         )
         # the hidden server-rendered view would otherwise get a server image on every change
         images_only_in_server_rendering(scene.plotter, container.server)
+
+
+def _view_point(at) -> tuple[float, float, float, float] | None:
+    """A point of the view as add_scene_view reports it, [x, y, width, height]; None if it is not one."""
+    try:
+        x, y, width, height = (float(value) for value in at)
+    except (TypeError, ValueError):
+        return None
+    return (x, y, width, height) if width > 0 and height > 0 and np.isfinite([x, y]).all() else None
 
 
 def _field(quantity: TimeQuantity, units: np.ndarray) -> EndField:

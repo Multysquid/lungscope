@@ -57,10 +57,18 @@ def tiny_study() -> xr.Dataset:
     return study
 
 
-def tree_study(depth: int = 11) -> xr.Dataset:
-    """2 runs x 3 times on binary_tree(depth), like tiny_study; depth 11 gives 3,071 elements."""
+def tree_study(depth: int = 11, unit_length: float | None = None) -> xr.Dataset:
+    """2 runs x 3 times on binary_tree(depth), like tiny_study; depth 11 gives 3,071 elements.
+
+    ``unit_length`` makes the terminal units that long, on in the direction of their airway: those
+    of binary_tree are short and sit in the joint spheres of the thicker deepest airways.
+    """
     mesh = binary_tree(depth)
     ends = np.asarray(mesh.points)[np.asarray(mesh.cell_connectivity).reshape(-1, 2)]
+    if unit_length is not None:
+        units = np.asarray(mesh.cell_data["v0"]) > 0
+        along = ends[units, 1] - ends[units, 0]
+        ends[units, 1] = ends[units, 0] + unit_length * along / np.linalg.norm(along, axis=1)[:, None]
     count = mesh.n_cells
     p_1 = 100 + np.random.default_rng(0).normal(0, 0.01, (2, 3, count))
     dims = ("realization", "time", "entity")
@@ -99,9 +107,9 @@ def send(state, **changes):
     state.flush()
 
 
-def click(server, event, moved=False):
+def click(server, event, moved=False, at=None):
     """A click in the 3D view, as the view reports it."""
-    server.controller.trigger_fn("click_element")(event, moved)
+    server.controller.trigger_fn("click_element")(event, moved, at)
     server.state.flush()
 
 
@@ -133,6 +141,8 @@ def test_viewer_page():
     assert "vtk-remote-local-view" in page  # the 3D view
     view_id = re.search(r'viewId="([^"]+)"', page).group(1)
     assert view_id in state  # its state lives on this page's server, not on trame's default one
+    assert "pick_at = (box =>" in page and "[$event, pick_moved, pick_at]" in page  # where a click was
+    assert state.pick_at is None
 
 
 def test_viewer_page_for_a_mesh_has_no_time_bar_and_no_picking():
@@ -218,6 +228,39 @@ def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
     assert state.pick["title"] == "Airway 0 · generation 0"
     send(state, show_units=False)
     assert not any(actor.GetVisibility() for actor in scene._actors["units"])
+
+
+def test_a_click_beside_everything_drawn_picks_the_dot_under_the_pointer():
+    # A click where the browser drew nothing comes without an event: the line of sight runs through where
+    # the pointer was, from the server's camera, and a 2-px dot is under the pointer.
+    server = get_server("test_large_click", client_type="vue3")
+    study = tree_study(unit_length=3.0)
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    build_viewer(server, scene, "tree (2 samples)")
+    server.state.ready()
+    state = server.state
+    inner, tip = study["endpoints"].values[2047]  # the first terminal unit, on airway 1023
+    out = (tip - inner) / np.linalg.norm(tip - inner)
+    # The browser's camera, zoomed in from beyond the unit's tip. The server's camera follows it, set
+    # the way trame-vtk sets it (VTK's setters, which leave the clipping range as it was).
+    camera = scene.plotter.camera
+    camera.SetPosition(*(tip + 10 * out))
+    camera.SetFocalPoint(*tip)
+    camera.SetViewUp(*np.cross(out, np.eye(3)[np.argmin(np.abs(out))]))
+    middle = [400.0, 300.0, 800.0, 600.0]  # the middle of a view of 800 x 600 pixels
+    click(server, None, at=middle)
+    assert state.pick["title"] == "Terminal unit 2047"
+    send(state, pick=None, pick_element=None)
+    send(state, show_units=False)
+    click(server, None, at=middle)  # the hidden dot cannot be picked: the airway behind it, which it hangs on
+    assert state.pick["title"] == "Airway 1023 · generation 10"
+    send(state, pick=None, pick_element=None)
+    click(server, None)  # where the click was is not known
+    assert state.pick is None
+
+    server, _, _ = viewer("test_small_click")  # tiny_study: a click on nothing picks nothing, as before
+    click(server, None, at=middle)
+    assert server.state.pick is None
 
 
 def test_playback_runs_to_the_last_step_and_stops():

@@ -23,11 +23,12 @@ Public interface
     by one of them and returns its legend; ``color_by`` and ``legend`` are the current ones;
     ``changes_over_time`` tells whether the coloring follows the time step.
   - ``paint(step)`` draws a time step; ``set_units_visible`` and ``set_lung_visible`` toggle
-    parts; ``element_at(event)`` tells which element a click hits.
+    parts; ``element_at(event, at)`` tells which element a click hits (``at``: where the
+    pointer was in the view). The overview's lines and dots are picked within a few pixels.
   - ``update_view()`` sends the changes to the browser; call it after ``show``, ``paint`` or a
     visibility change. The server renders an image of the view only in server rendering.
 - ``add_scene_view(scene, click)``: the scene's view in the page, rendered in the browser
-  (server rendering from the view's menu); ``click(event, moved)``.
+  (server rendering from the view's menu); ``click(event, moved, at)``.
 - ``add_legend()``: the legend of the coloring (state variable ``legend``).
 - ``run_chart(times, runs, label, unit, revision)``: the plot of one element's runs over time;
   a ``RunChart`` with ``figure`` (a Plotly figure as plain data, without a time marker),
