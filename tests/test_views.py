@@ -7,7 +7,13 @@ import pyvista as pv
 from conftest import binary_tree
 
 from lungscope.analysis import TimeQuantity
-from lungscope.views.coloring import FIELD_ARRAY, UNCERTAINTY_COLORMAP, colormap_colors
+from lungscope.views.coloring import (
+    FIELD_ARRAY,
+    UNCERTAINTY_COLORMAP,
+    EndField,
+    colormap_colors,
+    end_field_values,
+)
 from lungscope.views.geometry import build_geometry, mesh_nodes, tube_radii
 from lungscope.views.lung_shape import analyse_tree, front_view, lung_surface
 from lungscope.views.picking import ElementPicker
@@ -61,6 +67,16 @@ def test_field_ranges(tree):
     assert (mean.lo, mean.hi) == (0.0, 2.0)
     spread = _field(TimeQuantity("s", "s", start + 1, end + 1, uncertain=True), units)
     assert (spread.lo, spread.hi, spread.cmap) == (0.0, 3.0, UNCERTAINTY_COLORMAP)  # from zero up
+
+
+def test_field_values_run_exactly_from_end_to_end():
+    start, end = np.array([[0.1, 100.0, np.nan]]), np.array([[-0.2, 101.0, 5.0]])
+    field = EndField("f", start, end, -1.0, 1.0)
+    element, position = np.array([0, 0, 0, 1, 2, 2]), np.array([0.0, 0.5, 1.0, 1.0, 0.0, 1.0])
+    values = end_field_values(field, 0, element, position)
+    assert (values[0], values[2], values[3]) == (0.1, -0.2, 101.0)  # 0.1 + (-0.2 - 0.1) is not -0.2
+    assert values[1] == pytest.approx(-0.05)
+    assert np.isnan(values[4:]).all()  # an element with a NaN end has no values
 
 
 def drawn(actor) -> np.ndarray:

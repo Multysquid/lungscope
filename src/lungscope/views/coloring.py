@@ -232,9 +232,13 @@ def element_positions(
 
 
 def end_field_values(field: EndField, step: int, element: np.ndarray, position: np.ndarray) -> np.ndarray:
-    """A field's values at points given by element and position, for one time step."""
+    """A field's values at points given by element and position, for one time step.
+
+    They run linearly from the value at the element's first end to the value at its last end,
+    and are exactly these values at positions 0 and 1; NaN where either end has no value.
+    """
     start, end = field.start[step, element], field.end[step, element]
-    return start + position * (end - start)
+    return (1.0 - position) * start + position * end
 
 
 def _field_range(field: EndField) -> tuple[float, float]:
