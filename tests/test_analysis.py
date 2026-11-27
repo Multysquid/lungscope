@@ -25,6 +25,19 @@ def synthetic_study() -> xr.Dataset:
     return study
 
 
+def sampled_study() -> xr.Dataset:
+    """synthetic_study with inputs that differ between the samples, as data.load_study gives them:
+    radius (a placeholder 0 on the terminal unit) and elasticity_e (placeholder 0 on the airways)."""
+    study = synthetic_study().assign_coords(block_id=("entity", [1, 1, 2]))
+    dims = ("realization", "entity")
+    study["radius"] = (dims, [[2.0, 1.0, 0.0], [2.5, 1.0, 0.0], [1.5, 1.6, 0.0]])
+    study["elasticity_e"] = (dims, [[0.0, 0.0, 5000.0], [0.0, 0.0, 6000.0], [0.0, 0.0, 7000.0]])
+    study["tu_label"] = (dims, [[0, 0, 1], [0, 0, 2], [0, 0, 3]])  # an integer label
+    study["radius"].attrs["units"] = "mm"
+    study["elasticity_e"].attrs["units"] = "Pa"
+    return study
+
+
 def test_ensemble_mean_keeps_nan():
     values = xr.DataArray([[1.0, np.nan], [3.0, np.nan]], dims=("realization", "entity"))
     mean = analysis.ensemble_mean(values)
@@ -51,6 +64,52 @@ def test_quantile_ranges():
 
 def test_terminal_units():
     assert analysis.terminal_units(synthetic_study()).tolist() == [False, False, True]
+
+
+def test_terminal_units_where_v0_differs_between_samples():
+    study = synthetic_study().drop_vars("v0")
+    study["v0"] = (("realization", "entity"), [[0.0, 0.0, 900.0], [0.0, 0.0, 1100.0], [0.0, 0.0, 1000.0]])
+    assert "v_0" not in study.variables  # decided by the mean v0, not by 4C's v_0
+    assert analysis.terminal_units(study).tolist() == [False, False, True]
+
+
+def test_placeholders():
+    blocks = np.array([1, 1, 2, 2])
+    # zero on the terminal units in every sample, and NaN in one sample on the second airway
+    values = np.array([[2.0, 1.0, 0.0, 0.0], [2.1, np.nan, 0.0, 0.0]])
+    assert analysis.placeholders(values, blocks).tolist() == [False, True, True, True]
+    # defined on both element types and differing on one of them only: nothing is a placeholder
+    both = np.array([[1.0, 1.0, 5.0, 5.0], [1.0, 1.0, 6.0, 6.0]])
+    assert not analysis.placeholders(both, blocks).any()
+    # a zero on some elements of a type only is a value
+    assert not analysis.placeholders([0.0, 1.0, 3.0, 4.0], blocks).any()
+    # one value per element, as in a single mesh; without element types only NaN counts
+    assert analysis.placeholders([1.0, 2.0, 0.0, 0.0], blocks).tolist() == [False, False, True, True]
+    assert analysis.placeholders([1.0, np.nan, 0.0, 0.0]).tolist() == [False, True, False, False]
+
+
+def test_input_quantities_of_the_inputs_that_differ_between_samples():
+    quantities = analysis.input_quantities(sampled_study())
+    names = [quantity.name for quantity in quantities]
+    assert names == ["radius (mean)", "radius (std)", "elasticity_e (mean)", "elasticity_e (std)"]
+    assert [quantity.uncertain for quantity in quantities] == [False, True, False, True]
+    mean, std, elasticity = quantities[0], quantities[1], quantities[2]
+    np.testing.assert_allclose(mean.values[:2], [2.0, 1.2])
+    np.testing.assert_allclose(std.values[:2], [0.5, np.sqrt(0.12)])  # sample std, ddof = 1
+    assert np.isnan(mean.values[2]) and np.isnan(std.values[2])  # radius is a placeholder on the unit
+    assert mean.members.shape == (3, 3)
+    np.testing.assert_allclose(mean.members[:, :2], [[2.0, 1.0], [2.5, 1.0], [1.5, 1.6]])
+    assert np.isnan(mean.members[:, 2]).all()
+    assert mean.realizations.tolist() == [0, 1, 2]
+    assert (mean.input, mean.unit) == ("radius", "mm")
+    assert mean.label == "radius [mm], mean of 3 samples"
+    assert std.label == "radius standard deviation [mm], 3 samples"
+    assert np.isnan(elasticity.values[:2]).all()  # placeholder zeros on the airways
+    assert elasticity.values[2] == 6000.0
+
+
+def test_no_input_quantities_when_every_input_is_the_same_in_every_sample():
+    assert analysis.input_quantities(synthetic_study()) == []  # v0 is a coord: the same everywhere
 
 
 def test_mean_pressure():

@@ -1,9 +1,11 @@
-"""Quantities the viewer can show over time, computed from the study dataset.
+"""Quantities the viewer can show, computed from the study dataset.
 
-Each quantity is a value per element and output time, known at both ends of the element; for a
-quantity of the whole element both ends hold the same value. NaN marks elements for which the
-quantity is not defined. Each quantity also carries every run's value per element (``members``)
-for per-element plots. There are no colors here: the views decide how to draw them.
+A ``TimeQuantity`` is a value per element and output time, known at both ends of the element; for
+a quantity of the whole element both ends hold the same value. An ``InputQuantity`` is a value per
+element that does not change over time: the mean or the spread of an input that differs between
+the samples. NaN marks elements for which a quantity is not defined. Each quantity also carries
+every run's value per element (``members``) for per-element plots. There are no colors here: the
+views decide how to draw them.
 """
 
 from dataclasses import dataclass
@@ -11,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 import xarray as xr
 
-from lungscope.analysis.statistics import ensemble_mean
+from lungscope.analysis.statistics import ensemble_mean, run_spread
 
 
 @dataclass(frozen=True)
@@ -30,13 +32,93 @@ class TimeQuantity:
     unit: str = ""
 
 
+@dataclass(frozen=True)
+class InputQuantity:
+    """A statistic per element of an input that differs between the samples, ready to be shown.
+
+    It does not change over time: the input is read once per run, from that sample's mesh.
+    """
+
+    name: str  # its entry in "Color by", e.g. "radius (mean)"
+    label: str  # legend title: the input, its unit and what was computed
+    input: str  # the input cell array it describes, e.g. "radius"
+    values: np.ndarray  # (entity,): the mean or the standard deviation over the samples
+    members: np.ndarray  # (realization, entity): each sample's value
+    realizations: np.ndarray  # the sample ids of the rows of ``members``
+    uncertain: bool = False  # the spread between the samples, not their mean
+    unit: str = ""
+
+
 ELEMENT_VALUE_NOTE = "Airways: value at the middle (mean of both ends). Terminal units: at the entrance."
 
 
+def placeholders(values, blocks=None) -> np.ndarray:
+    """Elements for which an input array has no meaning, (entity,).
+
+    ``values`` holds one value per element, (entity,), or one row per sample, (realization,
+    entity). An element is not defined where a sample holds NaN, and where its element type holds
+    placeholder zeros: an element type (``blocks``, e.g. ``block_id``) whose values are zero on all
+    its elements in every sample while another element type has non-zero values, e.g. ``radius``
+    on terminal units or ``elasticity_e`` on airways in 4C's lung input.
+    """
+    samples = np.asarray(values, dtype=float)
+    samples = samples.reshape(-1, samples.shape[-1])
+    undefined = ~np.isfinite(samples).all(axis=0)
+    if blocks is not None:
+        blocks = np.asarray(blocks)
+        for block in np.unique(blocks):
+            inside = blocks == block
+            if np.all(samples[:, inside] == 0) and np.any(samples[:, ~inside] != 0):
+                undefined |= inside
+    return undefined
+
+
+def input_quantities(study: xr.Dataset) -> list[InputQuantity]:
+    """Mean and standard deviation over the samples of every input that differs between them.
+
+    The simulation files decide which inputs these are: ``data.load_study`` keeps an input cell
+    array that is the same in every sample as a coord per entity, and gives one that differs the
+    dims (realization, entity). Each such float array gives "<input> (mean)" and "<input> (std)",
+    the sample standard deviation (ddof = 1) as for "pressure (std)". Integer arrays are labels,
+    such as ``generation`` or ``tu_label``, whose mean means nothing, and are left out. Values and
+    members are NaN where the input is not defined (``placeholders``, by ``block_id``).
+    """
+    blocks = study["block_id"].values if "block_id" in study.coords else None
+    count = study.sizes.get("realization", 0)
+    realizations = np.asarray(study["realization"].values) if "realization" in study.coords else np.arange(count)
+    quantities = []
+    for name, variable in study.data_vars.items():
+        if variable.dims != ("realization", "entity") or variable.dtype.kind != "f":
+            continue
+        members = np.array(variable.values, dtype=float)
+        members[:, placeholders(members, blocks)] = np.nan
+        spread = run_spread(members)
+        unit = variable.attrs.get("units", "")
+        in_unit = f" [{unit}]" if unit else ""
+        common = {"input": name, "members": members, "realizations": realizations, "unit": unit}
+        quantities.append(
+            InputQuantity(f"{name} (mean)", f"{name}{in_unit}, mean of {count} samples", values=spread.mean, **common)
+        )
+        quantities.append(
+            InputQuantity(
+                f"{name} (std)",
+                f"{name} standard deviation{in_unit}, {count} samples",
+                values=spread.std,
+                uncertain=True,
+                **common,
+            )
+        )
+    return quantities
+
+
 def terminal_units(study: xr.Dataset) -> np.ndarray:
-    """Which entities are terminal units: those with a positive reference volume."""
-    if "v0" in study.variables and study["v0"].dims == ("entity",):
-        v0 = study["v0"].values
+    """Which entities are terminal units: those with a positive reference volume.
+
+    Where v0 differs between the samples, its mean over them decides, as in the drawn tree.
+    """
+    if "v0" in study.variables and study["v0"].dims in (("entity",), ("realization", "entity")):
+        v0 = study["v0"]
+        v0 = (v0.mean("realization") if "realization" in v0.dims else v0).values
     elif "v_0" in study.variables:
         v0 = study["v_0"].isel(realization=0, time=0).values
     else:
