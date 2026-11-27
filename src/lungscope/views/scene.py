@@ -32,6 +32,8 @@ from lungscope.views.geometry import build_geometry, unit_mask
 from lungscope.views.lung_shape import (
     LUNG_COLOR,
     LUNG_OPACITY,
+    Tree,
+    analyse_tree,
     front_view,
     lung_surface,
 )
@@ -65,6 +67,7 @@ class LungScene:
         self.mesh = mesh
         self.times = np.zeros(0) if times is None else np.asarray(times, dtype=float)
         self.units = unit_mask(mesh)  # which elements are terminal units
+        tree = analyse_tree(mesh)  # once, for the front view and the illustrative lung; None if no tree
         over_time = len(self.times) > 1
         self.fields = {q.name: _field(q, self.units) for q in quantities} if over_time else {}
         # the quantities that carry every run's values, for the plot of one element
@@ -94,15 +97,15 @@ class LungScene:
         self.color_by = DEFAULT_COLOR_BY if DEFAULT_COLOR_BY in self.options else self.options[0]
         self.legend = self.show(self.color_by)
         self.lung_actor = None
-        if lung is None:
-            lung = lung_surface(mesh)
+        if lung is None and tree is not None:
+            lung = lung_surface(mesh, tree=tree)
         if lung is not None:
             self.lung_actor = self.plotter.add_mesh(
                 lung, color=LUNG_COLOR, opacity=LUNG_OPACITY, smooth_shading=True, show_scalar_bar=False
             )
             self.lung_actor.SetPickable(False)  # clicks go through the lung to the airways inside
         self.has_lung = self.lung_actor is not None
-        self._front_camera()
+        self._front_camera(tree)
 
     @property
     def changes_over_time(self) -> bool:
@@ -188,17 +191,17 @@ class LungScene:
             actor.SetVisibility(self.units_visible)
         self._actors[group].append(actor)
 
-    def _front_camera(self) -> None:
+    def _front_camera(self, tree: Tree | None) -> None:
         """Set and fit the camera: upright, seen from the front, trachea up, right lung on the left.
 
-        PyVista otherwise places the camera only on the first render; the browser view takes this
-        camera over with the first scene.
+        ``tree`` is the mesh's ``analyse_tree``; without a tree the camera looks isometric. PyVista
+        otherwise places the camera only on the first render; the browser view takes this camera
+        over with the first scene.
         """
-        view = front_view(self.mesh)
-        if view is None:
+        if tree is None:
             self.plotter.view_isometric()
             return
-        direction, up = view
+        direction, up = front_view(self.mesh, tree)
         bounds = np.reshape(self.plotter.bounds, (3, 2))
         focus = bounds.mean(axis=1)
         distance = 3 * np.linalg.norm(bounds[:, 1] - bounds[:, 0])

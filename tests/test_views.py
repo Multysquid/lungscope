@@ -1,12 +1,15 @@
-"""Geometry, picking, colors, the scene and the run chart on a tiny synthetic tree, no browser."""
+"""Geometry, the front view and lung of a tree, picking, colors, the scene and the run chart on
+small synthetic trees, no browser."""
 
 import numpy as np
 import pytest
 import pyvista as pv
+from conftest import binary_tree
 
 from lungscope.analysis import TimeQuantity
 from lungscope.views.coloring import FIELD_ARRAY, UNCERTAINTY_COLORMAP, colormap_colors
-from lungscope.views.geometry import build_geometry
+from lungscope.views.geometry import build_geometry, mesh_nodes, tube_radii
+from lungscope.views.lung_shape import analyse_tree, front_view, lung_surface
 from lungscope.views.picking import ElementPicker
 from lungscope.views.run_chart import figure_at, run_chart
 from lungscope.views.scene import LungScene, _field
@@ -99,6 +102,38 @@ def test_scene_without_quantities_has_nothing_to_pick(tree):
     scene = LungScene(tree)
     assert scene.groups == [{"title": "Constant over time", "items": ["Solid color", "radius", "v0"]}]
     assert scene.element_at({"mode": "local", "ray": [[-50, 0, -5], [50, 0, -5]]}) is None
+
+
+def test_front_view_and_lung_accept_a_tree():
+    mesh = binary_tree(4)
+    assert (mesh.n_cells, np.count_nonzero(mesh.cell_data["v0"])) == (15 + 8, 8)  # airways and terminal units
+    tree = analyse_tree(mesh)
+    assert len(tree.lobes) == 2
+    np.testing.assert_array_equal(mesh_nodes(mesh, tube_radii(mesh)).positions[tree.inlet_node], [0.0, 0.0, 0.0])
+    for given, analysed in zip(front_view(mesh, tree), front_view(mesh), strict=True):
+        np.testing.assert_array_equal(given, analysed)  # direction, then view-up
+    lung = lung_surface(mesh, tree=tree)
+    assert lung.n_cells > 0
+    np.testing.assert_array_equal(lung.points, lung_surface(mesh).points)
+
+
+def test_the_scene_analyses_its_tree_once(monkeypatch):
+    mesh = binary_tree(4)
+    direction, up = front_view(mesh)
+    lung = lung_surface(mesh)
+    analysed = []
+
+    def counted(mesh):
+        analysed.append(mesh)
+        return analyse_tree(mesh)
+
+    monkeypatch.setattr("lungscope.views.lung_shape.analyse_tree", counted)
+    monkeypatch.setattr("lungscope.views.scene.analyse_tree", counted)
+    scene = LungScene(mesh)
+    assert len(analysed) == 1
+    np.testing.assert_array_equal(scene.lung_actor.mapper.dataset.points, lung.points)  # the same lung
+    np.testing.assert_allclose(scene.plotter.camera.direction, direction, atol=1e-12)  # and the same front view
+    np.testing.assert_allclose(scene.plotter.camera.up, up, atol=1e-12)
 
 
 def test_run_chart():

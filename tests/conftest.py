@@ -1,4 +1,5 @@
-"""Lobe masks for the tests: two ellipsoids, and NIfTI files written by hand after the NIfTI-1 standard."""
+"""Trees and lobe masks for the tests: a branching airway tree of any depth, two ellipsoids as lobe
+masks, and NIfTI files written by hand after the NIfTI-1 standard."""
 
 import gzip
 import struct
@@ -6,6 +7,53 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import pyvista as pv
+
+
+def binary_tree(depth: int) -> pv.UnstructuredGrid:
+    """An airway tree of ``depth`` generations that branch in two, a terminal unit after each last airway.
+
+    Depth d gives 2**d - 1 airways (generation 0, the trachea, to d - 1) and 2**(d - 1) terminal
+    units: depth 11 gives 2,047 airways and 1,024 units. The trachea runs down from the inlet at
+    the origin. Each airway is 0.8 times as long as its parent; the first child turns by 35
+    degrees and is 0.8 times as thick, the second by 45 degrees and 0.7 times as thick, and each
+    bifurcation's plane is turned by 90 degrees from its parent's, as in a lung. The elements
+    are in generation order, the terminal units last; cells carry ``radius`` (zero on the units,
+    as in 4C's input), ``v0`` (on the units only) and ``generation`` (-1 on the units).
+    """
+    points, cells, radius, generation = [np.zeros(3)], [], [], []
+
+    def add(start: int, stop: np.ndarray, thickness: float, level: int) -> int:
+        points.append(stop)
+        cells.append((start, len(points) - 1))
+        radius.append(thickness)
+        generation.append(level)
+        return len(points) - 1
+
+    # airways still to branch: end node, direction, normal of the bifurcation plane, length, radius
+    down = np.array([0.0, 0.0, -1.0])
+    tips = [(add(0, 10.0 * down, 1.0, 0), down, np.array([0.0, 1.0, 0.0]), 10.0, 1.0)]
+    for level in range(1, depth):
+        children = []
+        for node, direction, normal, length, thickness in tips:
+            side = np.cross(normal, direction)
+            for degrees, scale in ((35.0, 0.8), (-45.0, 0.7)):
+                turn = np.radians(degrees)
+                child = np.cos(turn) * direction + np.sin(turn) * side
+                end = add(node, points[node] + 0.8 * length * child, scale * thickness, level)
+                children.append((end, child, side, 0.8 * length, scale * thickness))
+        tips = children
+    airways = len(cells)
+    for node, direction, _, length, _ in tips:
+        add(node, points[node] + 0.3 * length * direction, 0.0, -1)
+    count = len(cells)
+    connectivity = np.column_stack([np.full(count, 2), cells]).ravel()
+    mesh = pv.UnstructuredGrid(connectivity, np.full(count, pv.CellType.LINE, dtype=np.uint8), np.array(points))
+    mesh.cell_data["radius"] = radius
+    mesh.cell_data["v0"] = np.where(np.arange(count) < airways, 0.0, 1.0)
+    mesh.cell_data["generation"] = generation
+    return mesh
+
 
 SHAPE = (48, 40, 36)
 # image coordinates (mm) of voxel (i, j, k): x and y run backwards, as a CT scanner writes them

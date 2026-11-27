@@ -172,6 +172,7 @@ class Tree:
 
     carina: np.ndarray
     inlet: np.ndarray
+    inlet_node: int  # the inlet's index in mesh_nodes(mesh, tube_radii(mesh)).positions
     carina_radius: float  # radius of the sphere at the carina
     up: np.ndarray  # along the trachea, towards the inlet
     lateral: np.ndarray  # from the right lung (first lobe) towards the left lung
@@ -226,6 +227,7 @@ def analyse_tree(mesh: pv.UnstructuredGrid) -> Tree | None:
     return Tree(
         carina=positions[carina],
         inlet=positions[inlet],
+        inlet_node=inlet,
         carina_radius=float(joint_radius[carina]),
         up=up,
         lateral=lateral,
@@ -254,9 +256,13 @@ def _right_first(lobes: list[Lobe], up: np.ndarray) -> list[Lobe]:
     return lobes if key[0] <= key[1] else [second, first]
 
 
-def front_view(mesh: pv.UnstructuredGrid) -> tuple[np.ndarray, np.ndarray] | None:
-    """Viewing direction and view-up for an upright front view: trachea up, right lung on the left."""
-    tree = analyse_tree(mesh)
+def front_view(mesh: pv.UnstructuredGrid, tree: Tree | None = None) -> tuple[np.ndarray, np.ndarray] | None:
+    """Viewing direction and view-up for an upright front view: trachea up, right lung on the left.
+
+    ``tree`` is the mesh's ``analyse_tree`` if it is at hand; without it, the mesh is analysed.
+    """
+    if tree is None:
+        tree = analyse_tree(mesh)
     if tree is None:
         return None
     return -tree.anterior, tree.up
@@ -283,7 +289,9 @@ class Egg:
         )
 
 
-def lung_surface(mesh: pv.UnstructuredGrid, resolution: int = 64) -> pv.PolyData | None:
+def lung_surface(
+    mesh: pv.UnstructuredGrid, resolution: int = 64, tree: Tree | None = None
+) -> pv.PolyData | None:
     """Translucent lung around the tree: one lung per main branch, split into lobes.
 
     Each lung is an egg-shaped body with a narrow, rounded apex next to the trachea, widening to a
@@ -291,10 +299,12 @@ def lung_surface(mesh: pv.UnstructuredGrid, resolution: int = 64) -> pv.PolyData
     Between the lungs the mediastinum stays free: a gap around an upright plane between the
     branches (see _separating_plane), as wide as the branches allow, and the space around the
     trachea and the carina. The right lung is split into upper, middle and lower lobe, the left
-    one into upper and lower lobe, with thin fissures. Returns None for a mesh that is not a tree
+    one into upper and lower lobe, with thin fissures. ``tree`` is the mesh's ``analyse_tree`` if
+    it is at hand; without it, the mesh is analysed. Returns None for a mesh that is not a tree
     of line elements.
     """
-    tree = analyse_tree(mesh)
+    if tree is None:
+        tree = analyse_tree(mesh)
     if tree is None:
         return None
     fissure = 0.004 * mesh.length  # gap between neighbouring lobes
