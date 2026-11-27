@@ -1,5 +1,7 @@
 """The overview of large trees: which elements become tubes, lines and dots, and how they are drawn."""
 
+import itertools
+
 import numpy as np
 import pytest
 import pyvista as pv
@@ -256,6 +258,32 @@ def test_the_overview_draws_a_quantity_from_its_first_end_to_its_last():
             assert without.any()
             assert np.isnan(drawn.point_data[FIELD_ARRAY][without]).all()  # drawn gray
             assert np.isfinite(drawn.point_data[FIELD_ARRAY][~without]).all()
+
+
+def test_a_large_tree_is_framed_without_the_lung():
+    def framing(scene: LungScene, bounds) -> tuple:
+        """Where VTK's camera reset puts the focal point for bounds, and the distance that fits them."""
+        fit = np.reshape(bounds, (3, 2))
+        radius = 0.5 * np.linalg.norm(fit[:, 1] - fit[:, 0])
+        return fit.mean(axis=1), radius / np.sin(np.radians(scene.plotter.camera.view_angle / 2))
+
+    scene = large_scene()
+    overview = scene.overview
+    tree = pv.merge([part.mesh for part in (overview.tubes, overview.lines, overview.dots)]).bounds
+    centre, distance = framing(scene, tree)
+    np.testing.assert_allclose(scene.plotter.camera.focal_point, centre, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(scene.plotter.camera.distance, distance, rtol=1e-9)
+    with_lung, _ = framing(scene, scene.plotter.bounds)
+    assert np.linalg.norm(with_lung - centre) > 1  # the lung would move the view
+    camera = scene.plotter.camera
+    np.testing.assert_allclose(camera.direction, -analyse_tree(scene.mesh).anterior, atol=1e-12)
+    corners = np.array(list(itertools.product(*np.reshape(scene.plotter.bounds, (3, 2)))))
+    depths = (corners - np.asarray(camera.position)) @ np.asarray(camera.direction)
+    assert camera.clipping_range[0] <= depths.min() and depths.max() <= camera.clipping_range[1]  # the lung too
+    small = LungScene(binary_tree(4))  # drawn whole: framed on everything, as before
+    centre, distance = framing(small, small.plotter.bounds)
+    np.testing.assert_allclose(small.plotter.camera.focal_point, centre, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(small.plotter.camera.distance, distance, rtol=1e-9)
 
 
 def test_a_large_tree_without_lines_and_a_small_one_as_an_overview():

@@ -83,7 +83,8 @@ class LungScene:
     without it, the illustrative lung of ``lung_surface`` is drawn. ``overview`` tells whether the
     tree is drawn as an overview (``build_overview``, for a mesh of LINE cells) or whole; by
     default a large tree (``is_large``) is drawn as an overview. The scene starts colored by
-    DEFAULT_COLOR_BY (or the first choice), seen from the front.
+    DEFAULT_COLOR_BY (or the first choice), seen from the front and framed on all that is drawn;
+    an overview is framed on the tree alone, without the lung.
     """
 
     def __init__(
@@ -147,7 +148,7 @@ class LungScene:
             )
             self.lung_actor.SetPickable(False)  # clicks go through the lung to the airways inside
         self.has_lung = self.lung_actor is not None
-        self._front_camera(tree)
+        self._front_camera(tree, None if self.overview is None else self._overview_bounds())
 
     @property
     def changes_over_time(self) -> bool:
@@ -324,22 +325,31 @@ class LungScene:
             actor.mapper.scalar_range = table.scalar_range
             actor.mapper.scalar_visibility = True
 
-    def _front_camera(self, tree: Tree | None) -> None:
+    def _front_camera(self, tree: Tree | None, bounds: tuple | None = None) -> None:
         """Set and fit the camera: upright, seen from the front, trachea up, right lung on the left.
 
-        ``tree`` is the mesh's ``analyse_tree``; without a tree the camera looks isometric. PyVista
-        otherwise places the camera only on the first render; the browser view takes this camera
-        over with the first scene.
+        ``tree`` is the mesh's ``analyse_tree``; without a tree the camera looks isometric. The
+        camera fits ``bounds`` (x_min, x_max, y_min, y_max, z_min, z_max), by default everything
+        drawn; the clipping range takes everything drawn. PyVista otherwise places the camera only
+        on the first render; the browser view takes this camera over with the first scene.
         """
         if tree is None:
-            self.plotter.view_isometric()
+            self.plotter.view_isometric(bounds=bounds)
             return
         direction, up = front_view(self.mesh, tree)
-        bounds = np.reshape(self.plotter.bounds, (3, 2))
-        focus = bounds.mean(axis=1)
-        distance = 3 * np.linalg.norm(bounds[:, 1] - bounds[:, 0])
+        fit = np.reshape(self.plotter.bounds if bounds is None else bounds, (3, 2))
+        focus = fit.mean(axis=1)
+        distance = 3 * np.linalg.norm(fit[:, 1] - fit[:, 0])
         self.plotter.camera_position = [tuple(focus - distance * direction), tuple(focus), tuple(up)]
-        self.plotter.reset_camera()
+        self.plotter.reset_camera(bounds=bounds)
+
+    def _overview_bounds(self) -> tuple | None:
+        """The bounds of what the overview draws: the tree without the lung around it."""
+        parts = [part.mesh for part in (self.overview.tubes, self.overview.lines, self.overview.dots) if part]
+        if not parts:
+            return None
+        corners = np.array([np.reshape(part.bounds, (3, 2)) for part in parts])
+        return tuple(np.column_stack([corners[:, :, 0].min(axis=0), corners[:, :, 1].max(axis=0)]).ravel())
 
 
 def add_scene_view(scene: LungScene, click) -> None:
