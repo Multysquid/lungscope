@@ -22,8 +22,9 @@ Public interface
   - ``paint(step)`` draws a time step; ``set_units_visible`` and ``set_lung_visible`` toggle
     parts; ``element_at(event)`` tells which element a click hits.
   - ``update_view()`` sends the changes to the browser; call it after ``show``, ``paint`` or a
-    visibility change.
-- ``add_scene_view(scene, click)``: the scene's view in the page; ``click(event, moved)``.
+    visibility change. The server renders an image of the view only in server rendering.
+- ``add_scene_view(scene, click)``: the scene's view in the page, rendered in the browser
+  (server rendering from the view's menu); ``click(event, moved)``.
 - ``add_legend()``: the legend of the coloring (state variable ``legend``).
 - ``run_chart(times, runs, label, unit, revision)``: the plot of one element's runs over time;
   a ``RunChart`` with ``figure`` (a Plotly figure as plain data, without a time marker),
@@ -35,7 +36,8 @@ Public interface
 
 Modules: ``geometry`` (tubes, spheres, nodes), ``lung_shape`` (the lung with its lobes, from
 masks or illustrative), ``coloring`` ("Color by" choices, legends, quantities over time),
-``picking`` (what a click hits), ``scene``, ``legend``, ``run_chart`` and ``demo``.
+``picking`` (what a click hits), ``rendering`` (server images only in server rendering),
+``scene``, ``legend``, ``run_chart`` and ``demo``.
 """
 
 from lungscope.views.demo import add_demo_view
