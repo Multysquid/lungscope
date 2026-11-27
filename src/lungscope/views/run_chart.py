@@ -5,14 +5,18 @@ the time axis: the values (each run thin and gray, their min–max band, the mea
 each run's difference from the mean, where a spread too small to see beside the values shows
 (pressures of hundreds of Pa differ by hundredths of a Pa between the runs). A vertical line
 marks the selected time step. ``add_run_chart`` puts the chart into the page.
+
+Plotly lays the two panels out once (``PANELS``); each chart then fills in its traces and titles
+as plain data. That is the figure plotly's figure objects would make, without their checks of
+every property, which took 30 ms per chart, and 0.1 s for the first one, on every new click.
 """
 
+import copy
 import json
 import math
 from dataclasses import dataclass
 
 import numpy as np
-import plotly.graph_objects as go
 import pyvista as pv
 from plotly.subplots import make_subplots
 from trame.widgets import html
@@ -29,6 +33,41 @@ GRID_COLOR = "#e1e0d9"
 AXIS_COLOR = "#c3c2b7"
 FONT = "Roboto, system-ui, sans-serif"  # the page's font (Vuetify)
 PANEL_GAP = 0.17  # vertical space between the panels (fraction of the plot), for a panel title
+AXIS = {
+    "showgrid": True, "gridcolor": GRID_COLOR, "gridwidth": 1, "zeroline": False, "showline": True,
+    "linecolor": AXIS_COLOR, "linewidth": 1, "ticks": "", "automargin": True,
+    "tickfont": {"color": MUTED_COLOR, "size": 10},
+}
+
+
+def _panels() -> dict:
+    """The layout every chart shares: two panels on one time axis, styled, without titles."""
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=PANEL_GAP, row_heights=[0.56, 0.44])
+    # the unit on every time tick also puts it into the hover header ("0.50 s")
+    fig.update_xaxes(**AXIS, hoverformat=".2f", ticksuffix=" s")
+    fig.update_yaxes(**AXIS)
+    fig.update_xaxes(title={"text": "time", "font": {"size": 11, "color": TEXT_COLOR}}, row=2, col=1)
+    fig.update_layout(
+        margin={"l": 8, "r": 8, "t": 22, "b": 8},
+        font={"family": FONT, "size": 11, "color": TEXT_COLOR},
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        hovermode="x unified",
+        hoverlabel={
+            "bgcolor": "#ffffff", "bordercolor": GRID_COLOR,
+            "font": {"family": FONT, "size": 11, "color": "#0b0b0b"},
+        },
+        legend={
+            "orientation": "h", "x": 0, "xanchor": "left", "y": -0.16, "yanchor": "top",
+            "traceorder": "reversed", "bgcolor": "rgba(0,0,0,0)", "font": {"size": 11},
+        },
+    )
+    layout = json.loads(fig.to_json())["layout"]
+    layout.pop("template", None)  # plotly.py's default look: replaced by the settings above
+    return layout
+
+
+PANELS = _panels()
 
 
 @dataclass
@@ -77,70 +116,45 @@ def run_chart(times, runs, label: str, unit: str, revision: str) -> RunChart | N
     suffix = f" {unit}" if unit else ""
     value = f"%{{y:.{digits}f}}{suffix}"  # (plotly.js 3.0 ignores a format with a "+" sign flag)
     x, x_runs = _data(times), _data(np.tile(np.append(times, np.nan), len(runs)))
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=PANEL_GAP, row_heights=[0.56, 0.44])
+    data = []
     for row, base in ((1, 0.0), (2, spread.mean)):
         top = row == 1
+        axes = {"xaxis": "x", "yaxis": "y"} if top else {"xaxis": "x2", "yaxis": "y2"}
         joined = np.column_stack([runs - base, np.full(len(runs), np.nan)])
         traces = [
-            go.Scatter(
-                x=x, y=_data(spread.lo - base, digits), customdata=[int(k) for k in spread.lowest],
-                mode="lines", line={"width": 0}, name="lowest", legendgroup="band", showlegend=False,
-                hovertemplate=f"{value} · lowest, run %{{customdata}}<extra></extra>",
-            ),
-            go.Scatter(
-                x=x, y=_data(spread.hi - base, digits), customdata=[int(k) for k in spread.highest],
-                mode="lines", line={"width": 0}, fill="tonexty", fillcolor=BAND_COLOR,
-                name="min–max", legendgroup="band", showlegend=top,
-                hovertemplate=f"{value} · highest, run %{{customdata}}<extra></extra>",
-            ),
-            go.Scatter(
-                x=x_runs, y=_data(joined, digits), mode="lines", connectgaps=False,
-                line={"color": RUN_COLOR, "width": 1}, name="each run", legendgroup="runs",
-                showlegend=top, hoverinfo="skip",
-            ),
-            go.Scatter(
-                x=x, y=_data(spread.mean - base, digits), mode="lines",
-                line={"color": MEAN_COLOR, "width": 2}, name="mean", legendgroup="mean", showlegend=top,
+            {
+                "x": x, "y": _data(spread.lo - base, digits), "customdata": [int(k) for k in spread.lowest],
+                "mode": "lines", "line": {"width": 0}, "name": "lowest", "legendgroup": "band", "showlegend": False,
+                "hovertemplate": f"{value} · lowest, run %{{customdata}}<extra></extra>",
+            },
+            {
+                "x": x, "y": _data(spread.hi - base, digits), "customdata": [int(k) for k in spread.highest],
+                "mode": "lines", "line": {"width": 0}, "fill": "tonexty", "fillcolor": BAND_COLOR,
+                "name": "min–max", "legendgroup": "band", "showlegend": top,
+                "hovertemplate": f"{value} · highest, run %{{customdata}}<extra></extra>",
+            },
+            {
+                "x": x_runs, "y": _data(joined, digits), "mode": "lines", "connectgaps": False,
+                "line": {"color": RUN_COLOR, "width": 1}, "name": "each run", "legendgroup": "runs",
+                "showlegend": top, "hoverinfo": "skip",
+            },
+            {
+                "x": x, "y": _data(spread.mean - base, digits), "mode": "lines",
+                "line": {"color": MEAN_COLOR, "width": 2}, "name": "mean", "legendgroup": "mean", "showlegend": top,
                 **({"hovertemplate": f"{value} · mean<extra></extra>"} if top else {"hoverinfo": "skip"}),
-            ),
+            },
         ]
-        for trace in traces:
-            fig.add_trace(trace, row=row, col=1)
-    axis = {
-        "showgrid": True, "gridcolor": GRID_COLOR, "gridwidth": 1, "zeroline": False, "showline": True,
-        "linecolor": AXIS_COLOR, "linewidth": 1, "ticks": "", "automargin": True,
-        "tickfont": {"color": MUTED_COLOR, "size": 10},
-    }
-    # the unit on every time tick also puts it into the hover header ("0.50 s")
-    fig.update_xaxes(**axis, hoverformat=".2f", ticksuffix=" s")
-    fig.update_yaxes(**axis)
-    fig.update_xaxes(title={"text": "time", "font": {"size": 11, "color": TEXT_COLOR}}, row=2, col=1)
+        data += [{"type": "scatter", **trace, **axes} for trace in traces]
+    layout = copy.deepcopy(PANELS)
     named = f"{label} [{unit}]" if unit else label
     difference = f"each run minus the mean [{unit}]" if unit else "each run minus the mean"
-    fig.update_layout(
-        annotations=[
-            _panel_title(named, fig.layout.yaxis.domain[1]),
-            _panel_title(difference, fig.layout.yaxis2.domain[1]),
-        ],
-        margin={"l": 8, "r": 8, "t": 22, "b": 8},
-        font={"family": FONT, "size": 11, "color": TEXT_COLOR},
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        hovermode="x unified",
-        hoverlabel={
-            "bgcolor": "#ffffff", "bordercolor": GRID_COLOR,
-            "font": {"family": FONT, "size": 11, "color": "#0b0b0b"},
-        },
-        legend={
-            "orientation": "h", "x": 0, "xanchor": "left", "y": -0.16, "yanchor": "top",
-            "traceorder": "reversed", "bgcolor": "rgba(0,0,0,0)", "font": {"size": 11},
-        },
-        uirevision=revision,
-    )
-    figure = json.loads(fig.to_json())
-    figure["layout"].pop("template", None)  # plotly.py's default look: replaced by the settings above
+    layout["annotations"] = [
+        _panel_title(named, layout["yaxis"]["domain"][1]),
+        _panel_title(difference, layout["yaxis2"]["domain"][1]),
+    ]
+    layout["uirevision"] = revision
     readouts = [_readout(spread, step, time, digits, suffix) for step, time in enumerate(times)]
-    return RunChart(figure, times, readouts)
+    return RunChart({"data": data, "layout": layout}, times, readouts)
 
 
 def figure_at(chart: RunChart, step: int) -> dict:
