@@ -37,6 +37,7 @@ from lungscope.views.lung_shape import (
 )
 from lungscope.views.picking import ElementPicker, click_ray
 from lungscope.views.rendering import images_only_in_server_rendering
+from lungscope.views.updates import changes_only
 
 BACKGROUND = "#fcfcfb"
 DEFAULT_COLOR_BY = "generation"
@@ -180,7 +181,7 @@ class LungScene:
         return self.picker.pick(*ray, ["airways", "units"] if self.units_visible else ["airways"])
 
     def update_view(self) -> None:
-        """Send the changed scene to the browser; the server renders an image only in server rendering."""
+        """Send the scene's changes to the browser; the server renders an image only in server rendering."""
         get_viewer(self.plotter).update()
 
     def _add(self, group: str, actor) -> None:
@@ -215,7 +216,7 @@ def add_scene_view(scene: LungScene, click) -> None:
     noted in the capture phase, before the view handles the events. The page's state needs
     ``pick_modes`` (["click"] to report clicks), ``pick_from`` and ``pick_moved``. The server
     renders images of the view only while the view's menu switches it to server rendering (see
-    ``rendering``).
+    ``rendering``), and an update sends the browser only what changed (see ``updates``).
     """
     with html.Div(
         style="width: 100%; height: 100%",
@@ -241,6 +242,8 @@ def add_scene_view(scene: LungScene, click) -> None:
         )
         # the hidden server-rendered view would otherwise get a server image on every change
         images_only_in_server_rendering(scene.plotter, container.server)
+        # and every change would send the whole scene to every page, besides its changes
+        changes_only(scene.plotter, container.server)
 
 
 def _field(quantity: TimeQuantity, units: np.ndarray) -> EndField:
