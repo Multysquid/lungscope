@@ -88,7 +88,13 @@ def _full_scene_at_page_open(server, views: list[VtkRemoteLocalView]) -> None:
 
 # ------------------------------------------------------------------ cells exported once
 
-_exported = {}  # reference id of a vtkCellArray -> (its MTime, the exported vtkIdTypeArray)
+_exported = {}  # reference id of a vtkCellArray -> (its version, the exported vtkIdTypeArray)
+
+
+def _version(cells) -> tuple[int, int, int]:
+    """When ``cells`` last changed: its own MTime and its arrays' (an edit of the connectivity in
+    place, followed by ``Modified()`` on that array, leaves the cell array's own MTime as it was)."""
+    return cells.GetMTime(), cells.GetOffsetsArray().GetMTime(), cells.GetConnectivityArray().GetMTime()
 
 
 def _legacy_cells(cells) -> vtkIdTypeArray:
@@ -98,7 +104,8 @@ def _legacy_cells(cells) -> vtkIdTypeArray:
     """
     key = reference_id(cells)
     record = _exported.get(key)
-    if record is not None and record[0] == cells.GetMTime():
+    version = _version(cells)
+    if record is not None and record[0] == version:
         return record[1]
     exported = vtkIdTypeArray()
     cells.ExportLegacyFormat(exported)

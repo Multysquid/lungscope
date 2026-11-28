@@ -172,3 +172,17 @@ def test_trame_vtks_own_serializer_hashes_unchanged_cells_again(page, monkeypatc
     hashed.clear()
     serialize_window(page.window, new_state=False, context=context)
     assert hashed  # the same cells, exported into new arrays, hashed again
+
+
+def test_cells_edited_in_place_are_exported_again():
+    # an edit of the connectivity in place leaves the vtkCellArray's own MTime as it was
+    mesh = pv.Sphere(theta_resolution=8, phi_resolution=8)
+    polys = mesh.GetPolys()
+    before = np.asarray(pv.convert_array(updates._legacy_cells(polys))).copy()
+    connectivity = polys.GetConnectivityArray()
+    edited = pv.convert_array(connectivity)
+    edited[[0, 1]] = edited[[1, 0]]
+    connectivity.Modified()
+    after = np.asarray(pv.convert_array(updates._legacy_cells(polys)))
+    assert not np.array_equal(after, before)
+    assert after[1] == before[2] and after[2] == before[1]  # (n, id0, id1, ...): the first two ids swapped
