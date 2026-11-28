@@ -4,8 +4,9 @@
     lungscope --mesh examples/random_field/lung.vtu     lung viewer for a single mesh file
     lungscope                                           the starter scene
 
-    lungscope --study ... --lobes examples/random_field_large
-        the lung drawn from lobe masks (lobe_*.nii.gz) instead of the illustrative one
+    lungscope --study output/random_field_large/study.json --lobes examples/random_field_large
+        the lung drawn from lobe masks (lobe_*.nii.gz) instead of the illustrative one; this
+        16-generation tree, like any of more than 2,000 elements, is drawn as an overview
     lungscope-fit-lobes examples/random_field_large --mesh examples/random_field_large/lung.vtu
         fit where the lobe masks sit on the mesh and write lobes.json next to them
 

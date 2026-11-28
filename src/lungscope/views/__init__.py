@@ -15,7 +15,8 @@ Public interface
   ``lung`` (e.g. from ``lobe_surface``), or else an illustrative lung fitted around the tree.
   A tree of more than 2,000 elements is drawn as an overview instead: tubes for the 1,024
   thickest airways, lines for the other airways and dots for the terminal units (``overview``
-  True or False decides for any tree).
+  True or False decides for any tree). The camera starts in front, framed on all that is drawn;
+  on an overview, on the tree without the lung.
   - What it shows: ``mesh``, ``times`` (output times in s), ``units`` (which elements are
     terminal units), ``charted`` (the quantities with every run's values, by name),
     ``has_units`` and ``has_lung``.
@@ -40,8 +41,9 @@ Public interface
 
 Modules: ``geometry`` (tubes, spheres, nodes), ``overview`` (the overview of a large tree),
 ``lung_shape`` (the lung with its lobes, from masks or illustrative), ``coloring`` ("Color by"
-choices, legends, quantities over time), ``picking`` (what a click hits), ``rendering``
-(server images only in server rendering), ``scene``, ``legend``, ``run_chart`` and ``demo``.
+choices, legends, quantities over time), ``picking`` (what a click hits: the drawn cells, or on
+an overview what is drawn within a few pixels), ``rendering`` (server images only in server
+rendering), ``scene``, ``legend``, ``run_chart`` and ``demo``.
 """
 
 from lungscope.views.demo import add_demo_view
