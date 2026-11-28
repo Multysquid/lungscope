@@ -143,6 +143,7 @@ def test_viewer_page():
     assert view_id in state  # its state lives on this page's server, not on trame's default one
     assert "pick_at = (box =>" in page and "[$event, pick_moved, pick_at]" in page  # where a click was
     assert state.pick_at is None
+    assert "legend.note" in page and "note" not in state.legend  # only an overview's legend has a note
 
 
 def test_viewer_page_for_a_mesh_has_no_time_bar_and_no_picking():
@@ -215,6 +216,7 @@ def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
     server.state.ready()
     state = server.state
     assert scene.overview is not None
+    assert state.legend["note"] == "Airways of radius under 0.06884 are drawn as lines, terminal units as dots."
     actors = list(scene.plotter.renderer.actors.values())
     assert len(actors) == 4  # tubes, lines, dots and the lung
     send(state, color_by="pressure (mean)")

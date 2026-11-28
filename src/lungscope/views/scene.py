@@ -48,7 +48,13 @@ from lungscope.views.lung_shape import (
     front_view,
     lung_surface,
 )
-from lungscope.views.overview import LINE_WIDTH, POINT_SIZE, build_overview, is_large
+from lungscope.views.overview import (
+    LINE_WIDTH,
+    POINT_SIZE,
+    build_overview,
+    is_large,
+    overview_note,
+)
 from lungscope.views.picking import (
     ElementPicker,
     TreePicker,
@@ -114,6 +120,7 @@ class LungScene:
         if overview is None:
             overview = is_large(mesh)
         self.overview = build_overview(mesh, tree) if overview else None  # None: the tree is drawn whole
+        self._note = None if self.overview is None else overview_note(self.overview)  # for the legend
         if self.overview is None:
             geometry = build_geometry(mesh)
             self.pieces = (("airways", geometry.airways), ("units", geometry.units))
@@ -159,10 +166,12 @@ class LungScene:
         """Color the airways and terminal units by one "Color by" choice; returns its legend.
 
         A quantity over time is drawn at the current time step (see ``paint``). The overview of a
-        large tree keeps its actors (see ``_recolor``).
+        large tree keeps its actors (see ``_recolor``), and its legend notes what it draws as
+        lines and dots (``note``).
         """
         if self.overview is not None:
-            return self._recolor(name)
+            legend = self._recolor(name)
+            return legend if legend is None or self._note is None else {**legend, "note": self._note}
         for group in self._actors.values():
             for actor in group:
                 self.plotter.remove_actor(actor, render=False)

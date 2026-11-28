@@ -26,6 +26,7 @@ from lungscope.views.overview import (
     build_overview,
     hops_from,
     is_large,
+    overview_note,
     tube_order,
 )
 from lungscope.views.scene import LungScene
@@ -213,6 +214,7 @@ def test_the_overview_keeps_its_actors_through_every_coloring():
             continue
         tables = [actor.mapper.lookup_table for actor, *_ in scene._painted]
         assert tables[0] is tables[1] is tables[2]  # one lookup table for the three parts
+        assert legend.pop("note") == overview_note(scene.overview)  # what is drawn as lines and dots
         field = scene.fields.get(name)
         if field is not None:
             assert legend == field_legend(field)
@@ -296,3 +298,28 @@ def test_a_large_tree_without_lines_and_a_small_one_as_an_overview():
     small = LungScene(binary_tree(4), overview=True)  # 15 airways, all of them tubes
     assert small.overview.lines is None and len(small._painted) == 2
     assert LungScene(binary_tree(4)).overview is None  # drawn whole by default
+
+
+def test_the_legend_notes_what_the_overview_draws_as_lines_and_dots():
+    scene = large_scene()
+    note = "Airways of radius under 0.06884 are drawn as lines, terminal units as dots."
+    assert scene.legend["note"] == note and scene.show("pressure (mean)")["note"] == note
+    assert scene.show("Solid color") is None  # no legend, and so no note
+    overview = scene.overview
+    thinnest = overview.radii[overview.is_tube].min()  # 0.8**4 * 0.7**5, which the note rounds down; 36 lines too
+    assert 0.06884 < thinnest < 0.06885 and overview.radii[overview.lines.element].max() == thinnest
+    assert "note" not in LungScene(binary_tree(4)).legend  # a tree drawn whole
+
+    mesh = binary_tree(11)
+    del mesh.cell_data["radius"]  # every airway equally thick: the tubes are the airways nearest the inlet
+    assert overview_note(build_overview(mesh)) == (
+        "Airways other than the 1,024 tubes are drawn as lines, terminal units as dots."
+    )
+    assert overview_note(build_overview(binary_tree(11), max_tubes=0)) == (
+        "All airways are drawn as lines, terminal units as dots."
+    )
+    assert overview_note(build_overview(binary_tree(10, units=3))) == "Terminal units are drawn as dots."  # no lines
+    without_units = binary_tree(4)
+    del without_units.cell_data["v0"]  # 23 airways; the 7 thickest are 0.512 and more, the next 0.49
+    assert overview_note(build_overview(without_units, max_tubes=7)) == "Airways of radius under 0.512 are drawn as lines."
+    assert overview_note(build_overview(without_units)) is None  # only tubes

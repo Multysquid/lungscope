@@ -30,7 +30,8 @@ Public interface
     visibility change. The server renders an image of the view only in server rendering.
 - ``add_scene_view(scene, click)``: the scene's view in the page, rendered in the browser
   (server rendering from the view's menu); ``click(event, moved, at)``.
-- ``add_legend()``: the legend of the coloring (state variable ``legend``).
+- ``add_legend()``: the legend of the coloring (state variable ``legend``); on an overview it
+  notes what is drawn as lines and dots.
 - ``run_chart(times, runs, label, unit, revision)``: the plot of one element's runs over time;
   a ``RunChart`` with ``figure`` (a Plotly figure as plain data, without a time marker),
   ``times`` and ``readouts`` (one per time step), or None if no run has a value.

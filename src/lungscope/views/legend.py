@@ -4,13 +4,15 @@ from trame.widgets import html
 from trame.widgets import vuetify3 as v3
 
 INK = "#52514e"
+MUTED = "#898781"
 
 
 def add_legend() -> None:
     """The legend in state variable ``legend`` (from ``LungScene.show``); hidden while it is None.
 
     A gradient or one block per value, with ticks, and a swatch for each listed item, such as
-    the gray of elements for which the coloring is not defined.
+    the gray of elements for which the coloring is not defined; below them the legend's ``note``,
+    if it has one, such as what the overview of a large tree draws as lines and dots.
     """
     tick_style = (
         "{ position: 'absolute', left: tick.pos + '%', top: 0, "
@@ -50,3 +52,4 @@ def add_legend() -> None:
         ):
             html.Span(style=(swatch_style,))
             html.Span("{{ item.label }}")
+        html.Div("{{ legend.note }}", v_if="legend.note", classes="text-caption mt-1", style=f"color: {MUTED}")

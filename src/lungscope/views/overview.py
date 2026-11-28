@@ -148,6 +148,27 @@ def build_overview(
     )
 
 
+def overview_note(overview: Overview) -> str | None:
+    """For the legend: what the overview draws as lines and as dots; None if it draws neither.
+
+    Every airway thinner than the thinnest tube is drawn as a line, so the note names that radius,
+    rounded down to 4 significant digits (a few lines can be as thick as the thinnest tube, where
+    equally thick airways meet the cut). Where no line is thinner than the tubes (all airways
+    equally thick, as in a mesh without radii), it counts the tubes instead.
+    """
+    ending = ", terminal units as dots." if overview.dots is not None else "."
+    if overview.lines is None:
+        return "Terminal units are drawn as dots." if overview.dots is not None else None
+    tubes = overview.radii[overview.is_tube]
+    if not tubes.size:
+        return f"All airways are drawn as lines{ending}"
+    cut = tubes.min()
+    if overview.radii[overview.lines.element].min() < cut:
+        scale = 10.0 ** (3 - np.floor(np.log10(cut)))  # 4 significant digits
+        return f"Airways of radius under {np.floor(cut * scale) / scale:.4g} are drawn as lines{ending}"
+    return f"Airways other than the {tubes.size:,} tubes are drawn as lines{ending}"
+
+
 def _tubes(mesh: pv.UnstructuredGrid, radii: np.ndarray, nodes: Nodes, is_tube: np.ndarray) -> OverviewPart | None:
     """The tube airways' cylinders, and a sphere at every node one of them owns; with point normals.
 
