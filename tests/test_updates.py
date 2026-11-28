@@ -186,3 +186,31 @@ def test_cells_edited_in_place_are_exported_again():
     after = np.asarray(pv.convert_array(updates._legacy_cells(polys)))
     assert not np.array_equal(after, before)
     assert after[1] == before[2] and after[2] == before[1]  # (n, id0, id1, ...): the first two ids swapped
+
+
+def test_a_page_that_is_still_loading_gets_the_whole_scene_with_each_change(page):
+    # a page asks for its state, then loads its scripts; its view subscribes to the changes only
+    # when it mounts, right after the page reports client_connected
+    page.root.get_server_state()
+    before = page.server.state[page.key]
+    page.scene.show("pressure (mean)")
+    page.scene.update_view()
+    assert len(changes(page)) == 1  # the pages open already get the changes
+    loading = page.server.state[page.key]
+    assert loading is not before  # and the loading page's state holds the scene as it is now
+    assert loading == full_scene(page)
+    page.server.state.flush()
+    page.root.life_cycle_update("client_connected")  # trame.lifecycle.update: the page has mounted
+    page.scene.paint(2)
+    page.scene.update_view()
+    assert len(changes(page)) == 2
+    assert page.server.state[page.key] is loading  # from then on, the changes only
+
+
+def test_a_page_that_never_mounts_stops_counting_as_loading(page, monkeypatch):
+    page.root.get_server_state()
+    monkeypatch.setattr(updates, "LOADING", 0.0)  # its time is up
+    before = page.server.state[page.key]
+    page.scene.paint(1)
+    page.scene.update_view()
+    assert page.server.state[page.key] is before
