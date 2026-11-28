@@ -265,6 +265,45 @@ def test_a_click_beside_everything_drawn_picks_the_dot_under_the_pointer():
     assert server.state.pick is None
 
 
+def test_a_large_tree_is_picked_alike_in_server_rendering():
+    # The server-rendered view reports the clicked pixel of the server's image (from the bottom left), and
+    # the line of sight comes from the server's camera; it must pick what the browser view picks there.
+    server = get_server("test_large_remote", client_type="vue3")
+    study = tree_study()
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    build_viewer(server, scene, "tree (2 samples)")
+    server.state.ready()
+    state, overview = server.state, scene.overview
+    renderer, (width, height) = scene.plotter.renderer, scene.plotter.render_window.GetSize()
+
+    def remote(point, offset=(0.0, 0.0)) -> tuple:
+        """A click of the server-rendered view near a point, and where it was in the page."""
+        renderer.SetWorldPoint(*point, 1.0)
+        renderer.WorldToDisplay()
+        x, y = np.asarray(renderer.GetDisplayPoint()[:2]) + offset
+        return {"mode": "remote", "position": {"x": x, "y": y}, "size": [width, height]}, [x, height - y, width, height]
+
+    event, at = remote([0.0, 0.0, -5.0])
+    click(server, event, at=at)
+    assert state.pick["title"] == "Airway 0 · generation 0"
+    rng = np.random.default_rng(0)
+    lines = 0.5 * (overview.lines.mesh.points[0::2] + overview.lines.mesh.points[1::2])
+    dots = overview.dots.mesh.points
+    targets = [[0.0, 0.0, -5.0], *lines[rng.choice(len(lines), 20)], *dots[rng.choice(len(dots), 20)]]
+    kinds = set()
+    for show_units in (True, False):
+        send(state, show_units=show_units)
+        for target in targets:  # each drawn within 3 px of the click, so something is picked while it shows
+            event, at = remote(target, rng.uniform(-2.0, 2.0, 2))
+            element = scene.element_at(event, at)
+            assert element == scene.element_at(None, at) == scene.element_at(event)  # the event alone tells it too
+            assert element is not None or not show_units
+            if element is not None:
+                kinds.add("dot" if scene.units[element] else "tube" if overview.is_tube[element] else "line")
+                assert show_units or not scene.units[element]  # hidden terminal units are never picked
+    assert kinds == {"tube", "line", "dot"}
+
+
 def test_playback_runs_to_the_last_step_and_stops():
     server, _, _ = viewer("test_play")
     state = server.state

@@ -110,6 +110,27 @@ def test_tree_picker_agrees_with_element_picker():
     assert compared >= 340  # 369 here; 355 to 369 with other seeds
 
 
+def test_tree_picker_of_an_overview_without_lines():
+    mesh = binary_tree(10, units=3)  # more than 2,000 elements, but every airway is a tube
+    # terminal units 1 long, so that their dots lie outside the joint spheres where they hang
+    ends = np.asarray(mesh.cell_connectivity).reshape(-1, 2)[np.asarray(mesh.cell_data["v0"]) > 0]
+    points = np.array(mesh.points)
+    along = points[ends[:, 1]] - points[ends[:, 0]]
+    points[ends[:, 1]] = points[ends[:, 0]] + along / np.linalg.norm(along, axis=1)[:, None]
+    mesh.points = points
+    overview = build_overview(mesh)
+    assert overview.lines is None
+    picker = TreePicker.of(overview)
+    assert picker.pick([-50.0, 0.0, -5.0], [50.0, 0.0, -5.0]) == 0  # through the trachea
+    unit, tip = overview.dots.element[0], overview.dots.mesh.points[0]  # a dot at the free end of its unit
+    inner = overview.nodes.ends[unit, 0]
+    out = (tip - overview.nodes.positions[inner]) / np.linalg.norm(tip - overview.nodes.positions[inner])
+    near, far = tip + out, tip - 2 * out  # seen from beyond the unit's tip, back along it
+    assert picker.pick(near, far, pixel=(0.001, 0.001)) == unit
+    airway = overview.nodes.owner[inner]  # the airway the unit hangs on, and its joint sphere
+    assert airway < 1023 and picker.pick(near, far, ["airways"], pixel=(0.001, 0.001)) == airway  # units hidden
+
+
 def test_camera_ray_matches_display_ray():
     plotter = pv.Plotter(off_screen=True, window_size=(640, 480))
     plotter.add_mesh(pv.Sphere(radius=5.0))
