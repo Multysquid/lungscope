@@ -18,11 +18,12 @@ import pyvista as pv
 from trame.widgets import html
 from trame_pyvista.ui import get_viewer, plotter_ui
 
-from lungscope.analysis import TimeQuantity, symmetric_range, value_range
+from lungscope.analysis import TimeQuantity, quantile_range
 from lungscope.views.coloring import (
     COLORMAP,
     DIVERGING_COLORMAP,
     FIELD_ARRAY,
+    RANGE_QUANTILES,
     SOLID_COLOR,
     UNCERTAINTY_COLORMAP,
     EndField,
@@ -30,11 +31,12 @@ from lungscope.views.coloring import (
     color_options,
     color_parts,
     color_spec,
+    drawn_values,
     element_positions,
-    end_field_values,
     field_legend,
     field_lookup,
     field_style,
+    log_scale_from,
     lookup,
     lookup_table,
     point_values,
@@ -93,7 +95,9 @@ class LungScene:
     tree is drawn as an overview (``build_overview``, for a mesh of LINE cells) or whole; by
     default a large tree (``is_large``) is drawn as an overview. The scene starts colored by
     DEFAULT_COLOR_BY (or the first choice), seen from the front and framed on all that is drawn;
-    an overview is framed on the tree alone, without the lung.
+    an overview is framed on the tree alone, without the lung. A quantity over time takes the
+    color range of the shown time step until ``set_range_per_step(False)``; ``legend`` is the
+    legend of what is shown.
     """
 
     def __init__(
@@ -145,10 +149,12 @@ class LungScene:
         self._painted = []
         self._field = None
         self._step = 0
+        self.range_per_step = True  # a field's colors span the shown step's values, not all steps'
         if self.overview is not None:
             self._add_overview()
         self.color_by = DEFAULT_COLOR_BY if DEFAULT_COLOR_BY in self.options else self.options[0]
-        self.legend = self.show(self.color_by)
+        self.legend = None
+        self.show(self.color_by)
         self.lung_actor = None
         if lung is None and tree is not None:
             lung = lung_surface(mesh, tree=tree)
@@ -173,8 +179,7 @@ class LungScene:
         lines and dots (``note``).
         """
         if self.overview is not None:
-            legend = self._recolor(name)
-            return legend if legend is None or self._note is None else {**legend, "note": self._note}
+            return self._set_legend(self._recolor(name))
         for group in self._actors.values():
             for actor in group:
                 self.plotter.remove_actor(actor, render=False)
@@ -188,7 +193,7 @@ class LungScene:
                     continue
                 part = piece.copy()
                 part.point_data[FIELD_ARRAY] = np.zeros(part.n_points)
-                actor = self.plotter.add_mesh(part, render=False, **field_style(self._field))
+                actor = self.plotter.add_mesh(part, render=False, **field_style(self._field, self._range_step))
                 # Smooth shading draws a copy with normals; make that copy the mapper's input, so
                 # a new array set on it (see paint) reaches the drawing.
                 drawn = actor.mapper.dataset
@@ -197,26 +202,50 @@ class LungScene:
                 self._painted.append((actor, drawn, *positions))
                 self._add(group, actor)
             self.paint(self._step)
-            return field_legend(self._field)
+            return self._set_legend(field_legend(self._field, self._range_step))
         spec = color_spec(self.mesh, name)
         for group, piece in self.pieces:
             for part in color_parts(spec, piece):
                 self._add(group, self.plotter.add_mesh(part.mesh, render=False, **part.kwargs))
-        return color_legend(spec)
+        return self._set_legend(color_legend(spec))
 
     def paint(self, step: int) -> None:
         """Put the shown quantity's values of time step ``step`` on the geometry.
 
         Every step gets a new array instead of overwriting the old one: the browser caches arrays
         by a hash of their content and fetches them later, and the server answers from the array
-        object the hash was made for, so an array must not change after it was sent.
+        object the hash was made for, so an array must not change after it was sent. With the
+        range per step, the colors and the legend get that step's range as well.
         """
         self._step = int(step)
         if self._field is None:
             return
         for actor, drawn, element, position in self._painted:
-            drawn.point_data[FIELD_ARRAY] = end_field_values(self._field, self._step, element, position)
+            drawn.point_data[FIELD_ARRAY] = drawn_values(self._field, self._step, element, position)
             actor.mapper.Update()  # the browser view sends the mapper's input without rendering first
+        if self.range_per_step:
+            self._map_values(field_lookup(self._field, self._step))
+            self._set_legend(field_legend(self._field, self._step))
+
+    def set_range_per_step(self, per_step: bool) -> dict | None:
+        """Let a quantity's colors span the shown step's values (True) or all steps'; returns the legend."""
+        self.range_per_step = bool(per_step)
+        if self._field is not None:
+            self._map_values(field_lookup(self._field, self._range_step))
+            self._set_legend(field_legend(self._field, self._range_step))
+        return self.legend
+
+    @property
+    def _range_step(self) -> int | None:
+        """The time step whose values a quantity's colors span; None: those of all steps."""
+        return self._step if self.range_per_step else None
+
+    def _set_legend(self, legend: dict | None) -> dict | None:
+        """Make ``legend`` the scene's legend, with the overview's note after its own; returns it."""
+        if legend is not None and self._note is not None:
+            legend = {**legend, "note": " ".join(filter(None, (legend.get("note"), self._note)))}
+        self.legend = legend
+        return legend
 
     def set_units_visible(self, visible: bool) -> None:
         self.units_visible = bool(visible)
@@ -320,9 +349,9 @@ class LungScene:
         self.color_by = name
         self._field = self.fields.get(name)
         if self._field is not None:
-            self._map_values(field_lookup(self._field))
+            self._map_values(field_lookup(self._field, self._range_step))
             self.paint(self._step)
-            return field_legend(self._field)
+            return field_legend(self._field, self._range_step)
         spec = color_spec(self.mesh, name)
         if spec.values is None:
             for actor, *_ in self._painted:
@@ -422,18 +451,37 @@ def _view_point(at) -> tuple[float, float, float, float, float] | None:
 
 
 def _field(quantity: TimeQuantity, units: np.ndarray) -> EndField:
-    """How a quantity is drawn, with a color range over the values that are drawn.
+    """How a quantity is drawn: its colormap, its scale and its color ranges.
 
-    A spread (``uncertain``) gets the single-hue uncertainty colormap, from zero (certain) up;
-    values of both signs a diverging colormap centered on zero; other values the default one.
-    A terminal unit shows the value at its first end only (``units``: which elements are
+    The color ranges, over all time steps and per step, span the values that are drawn between
+    the quantiles RANGE_QUANTILES. A spread (``uncertain``) gets the single-hue uncertainty
+    colormap, from zero (certain) up; values of both signs a diverging colormap centered on zero,
+    on a log scale where their sizes span decades (``log_scale_from``); other values the default
+    one. A terminal unit shows the value at its first end only (``units``: which elements are
     terminal units), so the value at its last end does not widen the range.
     """
-    drawn_end = np.where(units, quantity.start, quantity.end)
-    if quantity.uncertain:
-        lo, hi, cmap = 0.0, value_range(quantity.start, drawn_end)[1], UNCERTAINTY_COLORMAP
-    elif quantity.signed:
-        (lo, hi), cmap = symmetric_range(quantity.start, drawn_end), DIVERGING_COLORMAP
+    drawn = np.concatenate([quantity.start, np.where(units, quantity.start, quantity.end)], axis=1)
+    low, high = RANGE_QUANTILES
+    log_from = None
+    if quantity.signed:
+        sizes = np.abs(drawn)
+        top, step_top = quantile_range(sizes, high, high)[1], quantile_range(sizes, high, high, axis=1)[1]
+        (lo, hi), (step_lo, step_hi) = (-top, top), (-step_top, step_top)
+        cmap, log_from = DIVERGING_COLORMAP, log_scale_from(sizes)
     else:
-        (lo, hi), cmap = value_range(quantity.start, drawn_end), COLORMAP
-    return EndField(quantity.label, quantity.start, quantity.end, lo, hi, cmap=cmap)
+        (lo, hi), (step_lo, step_hi) = quantile_range(drawn, low, high), quantile_range(drawn, low, high, axis=1)
+        cmap = COLORMAP
+        if quantity.uncertain:
+            lo, step_lo, cmap = 0.0, np.zeros_like(step_lo), UNCERTAINTY_COLORMAP
+    return EndField(
+        quantity.label,
+        quantity.start,
+        quantity.end,
+        lo,
+        hi,
+        cmap=cmap,
+        step_lo=step_lo,
+        step_hi=step_hi,
+        log_from=log_from,
+        unit=quantity.unit,
+    )

@@ -8,11 +8,19 @@ from conftest import binary_tree
 
 from lungscope.analysis import TimeQuantity
 from lungscope.views.coloring import (
+    DIVERGING_COLORMAP,
     FIELD_ARRAY,
+    RANGE_QUANTILES,
     UNCERTAINTY_COLORMAP,
     EndField,
     colormap_colors,
+    drawn_values,
     end_field_values,
+    field_legend,
+    field_range,
+    log_scale_from,
+    log_ticks,
+    scaled,
 )
 from lungscope.views.geometry import build_geometry, mesh_nodes, tube_radii
 from lungscope.views.lung_shape import analyse_tree, front_view, lung_surface
@@ -63,10 +71,68 @@ def test_field_ranges(tree):
     start = np.array([[0.0, 0.5], [1.0, 2.0]])
     end = np.array([[0.5, 0.0], [1.5, 900.0]])  # the terminal unit's last end is not drawn
     units = np.array([False, True])
+    drawn = np.array([[0.0, 0.5, 0.5, 0.5], [1.0, 2.0, 1.5, 2.0]])  # both ends of the airway, the unit's first twice
+    low, high = RANGE_QUANTILES
     mean = _field(TimeQuantity("p", "p", start, end), units)
-    assert (mean.lo, mean.hi) == (0.0, 2.0)
+    assert (mean.lo, mean.hi) == tuple(np.quantile(drawn, [low, high]))
+    np.testing.assert_allclose(mean.step_lo, np.quantile(drawn, low, axis=1))
+    np.testing.assert_allclose(mean.step_hi, np.quantile(drawn, high, axis=1))
+    assert field_range(mean) == (mean.lo, mean.hi)  # all steps
+    assert field_range(mean, 1) == (mean.step_lo[1], mean.step_hi[1])
     spread = _field(TimeQuantity("s", "s", start + 1, end + 1, uncertain=True), units)
-    assert (spread.lo, spread.hi, spread.cmap) == (0.0, 3.0, UNCERTAINTY_COLORMAP)  # from zero up
+    assert (spread.lo, spread.hi, spread.cmap) == (0.0, np.quantile(drawn + 1, high), UNCERTAINTY_COLORMAP)
+    np.testing.assert_array_equal(spread.step_lo, 0.0)  # from zero up at every step too
+    assert mean.log_from is None and spread.log_from is None
+
+
+def test_each_step_has_its_own_range_that_extremes_do_not_stretch():
+    across = np.linspace(0.0, 30.0, 101)  # 30 Pa across the tree, at 0 Pa and at 600 Pa
+    breath = np.vstack([across, 600.0 + across])
+    breath[1, 50] = 10_000.0  # one extreme element
+    field = _field(TimeQuantity("p", "p", breath, breath), np.zeros(101, dtype=bool))
+    for step, base in ((0, 0.0), (1, 600.0)):
+        lo, hi = field_range(field, step)
+        assert base <= lo < base + 1 and base + 29 < hi < base + 30.5  # the extreme does not count
+    lo, hi = field_range(field)
+    assert lo < 1 and hi > 600  # over all steps: the 30 Pa across the tree are a twentieth of it
+    flat = _field(TimeQuantity("p", "p", np.full((2, 3), 5.0), np.full((2, 3), 5.0)), np.zeros(3, dtype=bool))
+    assert field_range(flat, 0) == (5.0, 6.0)  # one value: widened by one
+    none = np.full((2, 3), np.nan)
+    none[1] = 1.0
+    gap = _field(TimeQuantity("d", "d", none, none, signed=True), np.zeros(3, dtype=bool))
+    assert field_range(gap, 0) == field_range(gap) == (-1.0, 1.0)  # no values at step 0: the range of all steps
+
+
+def test_drops_whose_sizes_span_decades_get_a_log_scale():
+    sizes = np.logspace(-3, 2, 101)  # 0.001 to 100 Pa
+    drops = np.vstack([sizes, -sizes])  # the flow, and so the drop, reverses at the second step
+    field = _field(TimeQuantity("d", "d [Pa]", drops, drops, signed=True, unit="Pa"), np.zeros(101, dtype=bool))
+    assert field.cmap == DIVERGING_COLORMAP
+    assert field.log_from == pytest.approx(0.001)  # a power of ten at or below the smallest 5 % of the sizes
+    lo, hi = field_range(field, 1)
+    assert lo == -hi and hi == pytest.approx(np.quantile(np.concatenate([sizes, sizes]), RANGE_QUANTILES[1]))
+    # one more for every tenfold size beyond log_from: 1 + |v| / 0.001 = 10, 10^4, 10^5
+    np.testing.assert_allclose(scaled(field, [-99.999, 0.0, 0.009, 9.999]), [-5.0, 0.0, 1.0, 4.0])
+    element, position = np.array([0, 50, 100]), np.zeros(3)
+    np.testing.assert_allclose(drawn_values(field, 1, element, position), scaled(field, -sizes[element]))
+
+    legend = field_legend(field, 1)
+    labels = [tick["label"] for tick in legend["ticks"]]
+    assert labels == ["-10", "-0.1", "0", "0.1", "10"]  # every other power of ten, from the largest down
+    positions = [tick["pos"] for tick in legend["ticks"]]
+    assert positions[2] == pytest.approx(50.0) and positions == sorted(positions)
+    assert legend["note"] == "Logarithmic scale, linear within ±0.001 Pa."
+    assert legend["over_time"]
+
+    narrow = 1.0 + np.linspace(0.0, 1.0, 101)  # sizes of 1 to 2 Pa: linear
+    assert _field(TimeQuantity("d", "d", narrow[None], narrow[None], signed=True), np.zeros(101, dtype=bool)).log_from is None
+    assert log_scale_from(np.array([0.0, np.nan])) is None
+
+
+def test_log_ticks_where_no_power_of_ten_fits():
+    ticks = log_ticks(0.01, -0.05, 0.05)
+    assert [tick["label"] for tick in ticks] == ["-0.05", "0", "0.05"]
+    assert [tick["pos"] for tick in ticks] == pytest.approx([0.0, 50.0, 100.0])
 
 
 def test_field_values_run_exactly_from_end_to_end():

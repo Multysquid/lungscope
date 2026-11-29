@@ -17,7 +17,12 @@ from trame.app import get_server
 from lungscope.analysis import time_quantities
 from lungscope.app import build_starter, build_viewer, main
 from lungscope.views import LungScene, entity_mesh, figure_at, run_chart
-from lungscope.views.coloring import FIELD_ARRAY, end_field_values
+from lungscope.views.coloring import (
+    FIELD_ARRAY,
+    end_field_values,
+    field_legend,
+    field_range,
+)
 from lungscope.views.picking import ViewPoint
 
 THROUGH_AIRWAY_1 = {"mode": "local", "ray": [[2.5, -50, -12.5], [2.5, 50, -12.5]]}  # (0,0,-10)-(5,0,-15)
@@ -218,6 +223,32 @@ def test_time_step_recolors_and_switches_hide():
     assert scene.has_lung
     send(state, show_lung=False)
     assert not scene.lung_actor.GetVisibility()
+
+
+def test_the_color_range_follows_the_time_step_or_spans_all_steps():
+    server, scene, layout = viewer("test_color_range")
+    state = server.state
+    assert 'v-model="color_range"' in layout.html and "legend.over_time" in layout.html
+    assert state.color_range == "step" and "over_time" not in state.legend  # generation: no choice of range
+    send(state, color_by="pressure (mean)")
+    field = scene.fields["pressure (mean)"]
+    assert state.legend == field_legend(field, 0) and state.legend["over_time"]
+
+    def table_range() -> list:
+        return [actor.mapper.lookup_table.scalar_range for actor, *_ in scene._painted]
+
+    assert table_range() == [field_range(field, 0)] * len(scene._painted)
+    send(state, time_index=2)
+    assert state.legend == field_legend(field, 2)  # the range of step 2
+    assert table_range() == [field_range(field, 2)] * len(scene._painted)
+
+    send(state, color_range="all")
+    assert state.legend == field_legend(field) and table_range() == [field_range(field)] * len(scene._painted)
+    send(state, time_index=1)
+    assert state.legend == field_legend(field)  # the same at every step
+    assert table_range() == [field_range(field)] * len(scene._painted)
+    send(state, color_by="radius", color_range="step")
+    assert state.legend["title"] == "radius"  # a coloring constant over time keeps its range
 
 
 def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():

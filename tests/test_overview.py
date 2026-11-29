@@ -16,6 +16,7 @@ from lungscope.views.coloring import (
     color_spec,
     end_field_values,
     field_legend,
+    field_range,
     lookup,
 )
 from lungscope.views.geometry import mesh_nodes, tube_radii, unit_centres
@@ -217,8 +218,9 @@ def test_the_overview_keeps_its_actors_through_every_coloring():
         assert legend.pop("note") == overview_note(scene.overview)  # what is drawn as lines and dots
         field = scene.fields.get(name)
         if field is not None:
-            assert legend == field_legend(field)
-            reference = made_by_add_mesh(cmap=field.cmap, clim=(field.lo, field.hi))
+            assert field.log_from is None  # sizes that span less than LOG_SPAN: a linear scale
+            assert legend == field_legend(field, 0)  # the range of the shown step
+            reference = made_by_add_mesh(cmap=field.cmap, clim=field_range(field, 0))
         else:
             spec = color_spec(scene.mesh, name)
             assert legend == color_legend(spec)
