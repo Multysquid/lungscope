@@ -111,6 +111,37 @@ def input_quantities(study: xr.Dataset) -> list[InputQuantity]:
     return quantities
 
 
+@dataclass(frozen=True)
+class SampledInput:
+    """An input that differs between the samples: each sample's value per element, and their statistics.
+
+    What the viewer's input mode shows: one sample's input at a time, or its mean or standard
+    deviation over the samples per element.
+    """
+
+    name: str  # the input cell array, e.g. "elasticity_e"
+    unit: str
+    members: np.ndarray  # (realization, entity): each sample's value, NaN where the input is not defined
+    realizations: np.ndarray  # the sample ids of the rows of ``members``
+    mean: InputQuantity  # "<name> (mean)": the mean over the samples, per element
+    std: InputQuantity  # "<name> (std)": their sample standard deviation (ddof = 1), per element
+
+
+def sampled_inputs(study: xr.Dataset) -> list[SampledInput]:
+    """Every input that differs between the samples, with its mean and standard deviation over them.
+
+    The inputs and their statistics are those of ``input_quantities``, in dataset order.
+    """
+    pairs: dict[str, dict[str, InputQuantity]] = {}
+    for quantity in input_quantities(study):
+        pairs.setdefault(quantity.input, {})["std" if quantity.uncertain else "mean"] = quantity
+    inputs = []
+    for name, pair in pairs.items():
+        mean = pair["mean"]
+        inputs.append(SampledInput(name, mean.unit, mean.members, mean.realizations, mean, pair["std"]))
+    return inputs
+
+
 def terminal_units(study: xr.Dataset) -> np.ndarray:
     """Which entities are terminal units: those with a positive reference volume.
 

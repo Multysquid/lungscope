@@ -12,6 +12,8 @@ Public interface
 - ``symmetric_range(*arrays)``: a range centered on zero that covers every finite value.
 - ``quantile_range(values, low, high, axis=None)``: the values at two quantiles of the finite
   values, over all of them or along an axis (e.g. per time step).
+- ``field_summary(fields)``: ``FieldSummary`` of each field (row) over its elements: lowest,
+  highest and mean value and the standard deviation of its values (ddof = 0), NaN left out.
 - ``terminal_units(study)``: which entities are terminal units (positive reference volume; where
   v0 differs between the samples, a positive mean).
 - ``element_values(study, start_name, end_name)``: each run's value per element (realization,
@@ -33,6 +35,10 @@ Public interface
   ``realizations`` their sample ids; NaN where the input is not defined.
 - ``input_quantities(study)``: "<input> (mean)" and "<input> (std)" for every float input that the
   sample files show to differ between the samples, in dataset order.
+- ``SampledInput``: such an input with each sample's value per element (``members``, realization x
+  entity, NaN where it is not defined), the sample ids (``realizations``), its ``unit`` and its
+  ``mean`` and ``std`` (the two ``InputQuantity``).
+- ``sampled_inputs(study)``: every input that differs between the samples, as ``SampledInput``.
 - ``terminal_unit_centres(endpoints, reference_volume)``: midpoints of the elements with a
   positive reference volume, e.g. of an input mesh from ``data.read_input``.
 - ``fit_lobes(units, masks, world_from_index)``: the affine transform from the lobe masks' image
@@ -45,6 +51,7 @@ Public interface
 from lungscope.analysis.lobe_fit import LobeFit, fit_lobes, terminal_unit_centres
 from lungscope.analysis.quantities import (
     InputQuantity,
+    SampledInput,
     TimeQuantity,
     element_values,
     input_quantities,
@@ -52,12 +59,15 @@ from lungscope.analysis.quantities import (
     mean_pressure_differential,
     placeholders,
     pressure_std,
+    sampled_inputs,
     terminal_units,
     time_quantities,
 )
 from lungscope.analysis.statistics import (
+    FieldSummary,
     Spread,
     ensemble_mean,
+    field_summary,
     quantile_range,
     run_spread,
     symmetric_range,
@@ -65,12 +75,15 @@ from lungscope.analysis.statistics import (
 )
 
 __all__ = [
+    "FieldSummary",
     "InputQuantity",
     "LobeFit",
+    "SampledInput",
     "Spread",
     "TimeQuantity",
     "element_values",
     "ensemble_mean",
+    "field_summary",
     "fit_lobes",
     "input_quantities",
     "mean_pressure",
@@ -79,6 +92,7 @@ __all__ = [
     "pressure_std",
     "quantile_range",
     "run_spread",
+    "sampled_inputs",
     "symmetric_range",
     "terminal_unit_centres",
     "terminal_units",

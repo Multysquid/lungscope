@@ -110,6 +110,28 @@ def test_input_quantities_of_the_inputs_that_differ_between_samples():
 
 def test_no_input_quantities_when_every_input_is_the_same_in_every_sample():
     assert analysis.input_quantities(synthetic_study()) == []  # v0 is a coord: the same everywhere
+    assert analysis.sampled_inputs(synthetic_study()) == []
+
+
+def test_sampled_inputs_pair_each_input_with_its_mean_and_std():
+    inputs = analysis.sampled_inputs(sampled_study())
+    assert [sampled.name for sampled in inputs] == ["radius", "elasticity_e"]  # integer labels are left out
+    radius = inputs[0]
+    assert (radius.unit, radius.mean.name, radius.std.name) == ("mm", "radius (mean)", "radius (std)")
+    assert radius.members is radius.mean.members is radius.std.members
+    assert radius.realizations.tolist() == [0, 1, 2]
+    assert np.isnan(radius.members[:, 2]).all()  # a placeholder on the terminal unit
+
+
+def test_field_summary_over_the_elements_of_each_field():
+    fields = np.array([[1.0, 3.0, np.nan], [2.0, 2.0, 2.0], [np.nan, np.nan, np.nan]])
+    summary = analysis.field_summary(fields)
+    np.testing.assert_array_equal(summary.lo, [1.0, 2.0, np.nan])  # NaN: an element or a field without values
+    np.testing.assert_array_equal(summary.hi, [3.0, 2.0, np.nan])
+    np.testing.assert_array_equal(summary.mean, [2.0, 2.0, np.nan])
+    np.testing.assert_array_equal(summary.std, [1.0, 0.0, np.nan])  # of the field's own values: ddof = 0
+    single = analysis.field_summary([4.0, 6.0, np.inf])
+    assert (single.lo.tolist(), single.mean.tolist()) == ([4.0], [5.0])  # infinite values count as missing
 
 
 def test_mean_pressure():
