@@ -66,6 +66,7 @@ from lungscope.views.picking import (
     remote_view,
 )
 from lungscope.views.rendering import images_only_in_server_rendering
+from lungscope.views.updates import changes_only
 
 BACKGROUND = "#fcfcfb"
 DEFAULT_COLOR_BY = "generation"
@@ -285,7 +286,7 @@ class LungScene:
         return self.picker.pick(*ray, parts)
 
     def update_view(self) -> None:
-        """Send the changed scene to the browser; the server renders an image only in server rendering."""
+        """Send the scene's changes to the browser; the server renders an image only in server rendering."""
         get_viewer(self.plotter).update()
 
     def _click_view(self, event, at) -> ViewPoint | None:
@@ -407,7 +408,8 @@ def add_scene_view(scene: LungScene, click) -> None:
     rotates the view ends with a click too, so the pointer's way is noted in the capture phase,
     before the view handles the events. The page's state needs ``pick_modes`` (["click"] to report
     clicks), ``pick_from``, ``pick_moved`` and ``pick_at``. The server renders images of the view
-    only while the view's menu switches it to server rendering (see ``rendering``).
+    only while the view's menu switches it to server rendering (see ``rendering``), and an update
+    sends the browser only what changed (see ``updates``).
     """
     with html.Div(
         style="width: 100%; height: 100%",
@@ -433,6 +435,8 @@ def add_scene_view(scene: LungScene, click) -> None:
         )
         # the hidden server-rendered view would otherwise get a server image on every change
         images_only_in_server_rendering(scene.plotter, container.server)
+        # and every change would send the whole scene to every page, besides its changes
+        changes_only(scene.plotter, container.server)
 
 
 def _view_point(at) -> tuple[float, float, float, float, float] | None:

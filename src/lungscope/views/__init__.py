@@ -27,7 +27,8 @@ Public interface
     parts; ``element_at(event, at)`` tells which element a click hits (``at``: where the
     pointer was in the view). The overview's lines and dots are picked within a few pixels.
   - ``update_view()`` sends the changes to the browser; call it after ``show``, ``paint`` or a
-    visibility change. The server renders an image of the view only in server rendering.
+    visibility change. The server renders an image of the view only in server rendering, and a
+    page that opens gets the whole scene.
 - ``add_scene_view(scene, click)``: the scene's view in the page, rendered in the browser
   (server rendering from the view's menu); ``click(event, moved, at)``.
 - ``add_legend()``: the legend of the coloring (state variable ``legend``); on an overview it
@@ -44,7 +45,8 @@ Modules: ``geometry`` (tubes, spheres, nodes), ``overview`` (the overview of a l
 ``lung_shape`` (the lung with its lobes, from masks or illustrative), ``coloring`` ("Color by"
 choices, legends, quantities over time), ``picking`` (what a click hits: the drawn cells, or on
 an overview what is drawn within a few pixels), ``rendering`` (server images only in server
-rendering), ``scene``, ``legend``, ``run_chart`` and ``demo``.
+rendering), ``updates`` (an update sends only what changed), ``scene``, ``legend``, ``run_chart``
+and ``demo``.
 """
 
 from lungscope.views.demo import add_demo_view
