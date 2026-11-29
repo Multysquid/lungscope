@@ -44,3 +44,17 @@ def test_quantities_for_the_viewer(study):
     # the inlet pressure is prescribed, the same in every run: no spread at the trachea's inlet
     np.testing.assert_allclose(spread.start[:, 0], 0.0, atol=1e-9)
     assert spread.end[:, ~units].max() > 0
+
+
+def test_expansion_of_the_terminal_units(study):
+    mean, spread = analysis.expansion_quantities(study)
+    units = analysis.terminal_units(study)
+    assert np.isfinite(mean.members[..., units]).all() and np.isnan(mean.members[..., ~units]).all()
+    assert np.isfinite(mean.start[:, units]).all() and np.isnan(mean.start[:, ~units]).all()
+    # weighted by their reference volumes, the units' expansions give the QUEENS response
+    peak = int(np.abs(study["time"].values - 0.5).argmin())
+    v0 = study["v0"].values[units]
+    total = (mean.members[:, peak][:, units] * v0).sum(axis=1) / v0.sum()
+    np.testing.assert_allclose(total, study["total_volume_ratio_at_0_5_s"], rtol=1e-12)
+    assert (mean.start[:, units] > 1).all()  # the inlet pressure inflates every unit
+    assert (spread.start[:, units] > 0).all()  # their stiffness differs between the runs

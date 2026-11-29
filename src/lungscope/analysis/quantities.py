@@ -4,8 +4,12 @@ Each quantity is a value per element and output time, known at both ends of the 
 quantity of the whole element both ends hold the same value. NaN marks elements for which the
 quantity is not defined. Each quantity also carries every run's value per element (``members``)
 for per-element plots. There are no colors here: the views decide how to draw them.
+
+The pressures are known at both ends of every element. The expansion V/V₀ of a terminal unit,
+its volume over its reference volume, is a quantity of the whole unit; airways have none.
 """
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -26,11 +30,13 @@ class TimeQuantity:
     uncertain: bool = False  # describes the spread between the realizations, not a mean
     members: np.ndarray | None = None  # (realization, time, entity): each run's value per element
     member_label: str = ""  # what ``members`` holds, e.g. "pressure"
-    member_note: str = ""  # where on an element ``members`` is taken, if that matters
+    member_note: str = ""  # a note under their plot: where on an element they are taken, or what they are
     unit: str = ""
 
 
 ELEMENT_VALUE_NOTE = "Airways: value at the middle (mean of both ends). Terminal units: at the entrance."
+EXPANSION = "expansion V/V₀"  # its name in legends and plots
+EXPANSION_NOTE = "V/V₀: the terminal unit's volume over its reference volume."
 
 
 def terminal_units(study: xr.Dataset) -> np.ndarray:
@@ -116,6 +122,57 @@ def pressure_std(study: xr.Dataset) -> TimeQuantity:
         member_note=ELEMENT_VALUE_NOTE,
         unit=unit,
     )
+
+
+def expansion(study: xr.Dataset) -> xr.DataArray | None:
+    """Each run's expansion V/V₀ of every element, (realization, time, entity).
+
+    A terminal unit's volume V over its reference volume V₀, 1 at the reference volume. V₀ is the
+    one 4C writes with its results (``v_0``), else the input's (``v0``); it may differ between the
+    samples. NaN where the expansion is not defined: on the airways, which have no volume, and
+    wherever V₀ is not positive (the input's placeholder zero on airways). None if the study has no
+    volumes.
+    """
+    if "volume" not in study.data_vars:
+        return None
+    name = next((name for name in ("v_0", "v0") if name in study.variables), None)
+    if name is None:
+        return None
+    reference = study[name].where(study[name] > 0)
+    return (study["volume"] / reference).transpose("realization", "time", "entity")
+
+
+def expansion_quantities(study: xr.Dataset) -> list[TimeQuantity]:
+    """Mean and standard deviation of the expansion over the realizations (see ``expansion``).
+
+    "expansion (mean)" and "expansion (std)" (the sample standard deviation, ddof = 1, as for the
+    pressure), per element and time step, with every run's expansion as ``members``. Both ends of a
+    terminal unit hold its value; the airways are NaN. An empty list without expansion.
+    """
+    runs = expansion(study)
+    if runs is None or not np.isfinite(runs.values).any():
+        return []
+    count = study.sizes["realization"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # the airways: no run has a value
+        mean = np.asarray(ensemble_mean(runs).values, dtype=float)
+        std = np.asarray(runs.std("realization", ddof=1).values, dtype=float)
+    shared = {
+        "members": np.asarray(runs.values, dtype=float),  # one array for both
+        "member_label": EXPANSION,
+        "member_note": EXPANSION_NOTE,
+    }
+    return [
+        TimeQuantity("expansion (mean)", f"{EXPANSION}, mean of {count} samples", mean, mean, **shared),
+        TimeQuantity(
+            "expansion (std)",
+            f"{EXPANSION} standard deviation, {count} samples",
+            std,
+            std,
+            uncertain=True,
+            **shared,
+        ),
+    ]
 
 
 def time_quantities(study: xr.Dataset) -> list[TimeQuantity]:

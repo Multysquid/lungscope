@@ -19,9 +19,13 @@ Public interface
   ``start`` and ``end`` are arrays of shape (time, entity), NaN where the quantity is not
   defined; ``signed`` says it takes both signs, ``uncertain`` that it is a spread, not a mean.
   ``members`` holds every run's value per element (realization, time, entity), described by
-  ``member_label``, ``member_note`` (where on the element) and ``unit``.
+  ``member_label``, ``member_note`` (e.g. where on the element) and ``unit``.
 - ``mean_pressure(study)``, ``mean_pressure_differential(study)``: means over the realizations.
 - ``pressure_std(study)``: standard deviation of the pressure over the realizations (ddof = 1).
+- ``expansion(study)``: each run's expansion V/V₀ of every element (realization, time, entity):
+  a terminal unit's volume over its reference volume; NaN on the airways; None without volumes.
+- ``expansion_quantities(study)``: "expansion (mean)" and "expansion (std)" (ddof = 1) over the
+  realizations, with every run's expansion as members; an empty list without volumes.
 - ``time_quantities(study)``: all quantities that can be shown over time, in display order.
 - ``terminal_unit_centres(endpoints, reference_volume)``: midpoints of the elements with a
   positive reference volume, e.g. of an input mesh from ``data.read_input``.
@@ -36,6 +40,8 @@ from lungscope.analysis.lobe_fit import LobeFit, fit_lobes, terminal_unit_centre
 from lungscope.analysis.quantities import (
     TimeQuantity,
     element_values,
+    expansion,
+    expansion_quantities,
     mean_pressure,
     mean_pressure_differential,
     pressure_std,
@@ -57,6 +63,8 @@ __all__ = [
     "TimeQuantity",
     "element_values",
     "ensemble_mean",
+    "expansion",
+    "expansion_quantities",
     "fit_lobes",
     "mean_pressure",
     "mean_pressure_differential",
