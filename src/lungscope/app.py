@@ -14,8 +14,8 @@ trame's own options apply as well, e.g. ``--port 8080``, or ``--server`` to open
 
 The app reads the files through ``data`` and computes the quantities through ``analysis``. It
 builds the trame layout and coordinates the selections between the views: the coloring
-("Color by"), the time step (time bar and playback) and the clicked element, whose runs a popup
-plots. A click opens the popup with the quantity shown, or the pressure while the coloring does
+("Color by"), the time step (time bar and playback), the value window and the dynamic range (the
+legend's slider and switch) and the clicked element, whose runs a popup plots. A click opens the popup with the quantity shown, or the pressure while the coloring does
 not change over time; the popup follows the time step and the coloring until it is closed.
 """
 
@@ -177,11 +177,12 @@ def build_starter(server) -> SinglePageLayout:
 def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLayout:
     """The lung viewer page for one scene, and the state that links its views.
 
-    State: the coloring (``color_by``), whether a quantity's colors span the shown time step's
-    values or all steps' (``color_range``: "step" or "all"), the time step (``time_index``, with
-    ``play`` and ``speed``), the visible parts (``show_units``, ``show_lung``) and the clicked
-    element (``pick_element``, None while the popup is closed). Each change redraws the views it
-    concerns.
+    State: the coloring (``color_by``), the value window (``value_window``, the legend's slider),
+    whether the colors span the values drawn now, e.g. the shown time step's, or the whole range
+    (``dynamic_range``, the legend's switch), the time step (``time_index``, with ``play`` and
+    ``speed``), the visible parts (``show_units``, ``show_lung``) and the clicked element
+    (``pick_element``, None while the popup is closed). Each change redraws the views it concerns.
+    A new coloring opens the value window to its whole range.
     """
     state = server.state
     times = scene.times
@@ -194,8 +195,9 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     state.speed = DEFAULT_SPEED
     state.color_groups = scene.groups
     state.color_by = scene.color_by
-    state.color_range = "step" if scene.range_per_step else "all"
     state.legend = scene.legend
+    state.value_window = _whole_range(scene.legend)
+    state.dynamic_range = scene.dynamic
     state.has_units = state.show_units = scene.has_units
     state.has_lung = state.show_lung = scene.has_lung
     state.pick_element = None  # the element the popup shows, None while it is closed
@@ -254,13 +256,40 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     def on_color_by(color_by, **_):
         if color_by in scene.options:
             state.legend = scene.show(color_by)
+            state.value_window = _whole_range(state.legend)
             scene.update_view()
             update_popup()
 
-    @state.change("color_range")
-    def on_color_range(color_range, **_):
-        state.legend = scene.set_range_per_step(color_range != "all")
-        if scene.changes_over_time:
+    window = {"task": None, "asked": 0}  # the latest window comes in while the one before is drawn
+
+    @state.change("value_window")
+    def on_value_window(value_window, **_):
+        window["asked"] += 1
+        task = window["task"]
+        if (task is None or task.done()) and not scene.is_window(value_window):
+            window["task"] = asynchronous.create_task(draw_window())
+
+    async def draw_window() -> None:
+        """Draw the latest value window, until no newer one came in while the last was drawn.
+
+        The slider sends its window many times a second while it is dragged; on a large tree
+        drawing one takes longer than that, so only the latest is drawn.
+        """
+        drawn = None
+        while drawn != window["asked"]:
+            await asyncio.sleep(1 / MAX_FPS)  # the windows that wait come in first
+            drawn = window["asked"]
+            legend = scene.set_window(state.value_window)
+            if legend is not None:
+                with state:
+                    state.legend = legend
+                    scene.update_view()
+
+    @state.change("dynamic_range")
+    def on_dynamic_range(dynamic_range, **_):
+        legend = scene.set_dynamic(dynamic_range)
+        if legend is not None:
+            state.legend = legend
             scene.update_view()
 
     @state.change("show_lung")
@@ -275,10 +304,10 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
 
     @state.change("time_index")
     def on_time_index(time_index, **_):
-        scene.paint(time_index)
+        legend = scene.paint(time_index)
+        if legend is not None:  # with the dynamic range or a value window, the legend follows the step
+            state.legend = legend
         if scene.changes_over_time:
-            if scene.range_per_step:
-                state.legend = scene.legend  # the step's range
             scene.update_view()
         if state.pick_element is not None:
             update_popup()
@@ -365,6 +394,12 @@ def _remove_footer(layout) -> None:
     layout.footer.clear()
     layout.footer.app = None
     layout.footer.hide()
+
+
+def _whole_range(legend: dict | None) -> list | None:
+    """The value window over a legend's whole range (see ``LungScene.set_window``); None without one."""
+    span = (legend or {}).get("range")
+    return None if span is None else [span["min"], span["max"]]
 
 
 def _color_by_list() -> None:

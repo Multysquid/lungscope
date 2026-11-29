@@ -20,7 +20,8 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 import pyvista as pv
-from vtkmodules.vtkCommonCore import reference
+from vtkmodules.util.numpy_support import vtk_to_numpy
+from vtkmodules.vtkCommonCore import reference, vtkIdList, vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
 
 from lungscope.views.geometry import SPHERE_SCALE
@@ -157,20 +158,35 @@ class ElementPicker:
             locator.BuildLocator()
             self._pieces[name] = (locator, np.asarray(piece.cell_data["element_index"]))
 
-    def pick(self, near, far, pieces: Iterable[str] | None = None) -> int | None:
+    def pick(self, near, far, pieces: Iterable[str] | None = None, shown: np.ndarray | None = None) -> int | None:
         """Element of the first cell on the line from ``near`` to ``far`` (world coordinates).
 
-        Only the named pieces (all by default) can be hit; None if the line misses them.
+        Only the named pieces (all by default) can be hit, and only the elements that ``shown``
+        marks (per element; all for None); None if the line misses them.
         """
         names = list(self._pieces) if pieces is None else [name for name in pieces if name in self._pieces]
         start, stop = [float(v) for v in near], [float(v) for v in far]
         best, first = None, np.inf
         for name in names:
             locator, element = self._pieces[name]
-            t, cell = reference(0.0), reference(-1)
-            hit = locator.IntersectWithLine(start, stop, TOLERANCE, t, [0.0] * 3, [0.0] * 3, reference(0), cell)
-            if hit and float(t) < first:
-                best, first = int(element[int(cell)]), float(t)
+            if shown is None:
+                t, cell = reference(0.0), reference(-1)
+                hit = locator.IntersectWithLine(start, stop, TOLERANCE, t, [0.0] * 3, [0.0] * 3, reference(0), cell)
+                if hit and float(t) < first:
+                    best, first = int(element[int(cell)]), float(t)
+                continue
+            # every cell the line passes through, where it meets them: the first one shown counts
+            points, cells = vtkPoints(), vtkIdList()
+            locator.IntersectWithLine(start, stop, TOLERANCE, points, cells)
+            if not cells.GetNumberOfIds():
+                continue
+            hits = element[[cells.GetId(k) for k in range(cells.GetNumberOfIds())]]
+            line = np.subtract(stop, start)
+            t = (vtk_to_numpy(points.GetData()) - start) @ line / (line @ line)
+            t[~np.asarray(shown)[hits]] = np.inf
+            k = int(np.argmin(t))
+            if t[k] < first:
+                best, first = int(hits[k]), float(t[k])
         return best
 
 
@@ -210,7 +226,13 @@ class TreePicker:
             dots=(dots.mesh.points, dots.element) if dots else None,
         )
 
-    def pick(self, view: ViewPoint, parts: Iterable[str] | None = None, reach: float = PICK_PIXELS) -> int | None:
+    def pick(
+        self,
+        view: ViewPoint,
+        parts: Iterable[str] | None = None,
+        reach: float = PICK_PIXELS,
+        shown: np.ndarray | None = None,
+    ) -> int | None:
         """The element drawn under the point ``view`` of a view; None if there is none.
 
         The line of sight runs through the point, between the near and the far clipping plane
@@ -220,7 +242,8 @@ class TreePicker:
         passes through, or a line or dot where GL draws one on the pixel whose centre is the point
         (``_drawn_under``). If there is none, the nearest element within ``reach`` CSS pixels is
         taken (the front-most of equally near ones), else None. Only the named parts can be hit
-        ("airways", "units"; all by default).
+        ("airways", "units"; all by default), and only the elements that ``shown`` marks (per
+        element; all for None).
         """
         names = {"airways", "units"} if parts is None else set(parts)
         start, far = view.sight()
@@ -249,6 +272,8 @@ class TreePicker:
         with np.errstate(divide="ignore", invalid="ignore"):
             pixels = np.where(gap > 0, gap / size, 0.0)
         pixels[~((depth >= 0) & (depth <= length))] = np.inf  # only shapes between near and far
+        if shown is not None:
+            pixels[~np.asarray(shown)[elements]] = np.inf  # and only the elements drawn
         under = (kind <= SPHERES) & (pixels == 0)  # tubes and spheres that the line of sight passes through
         under |= self._drawn_under(view, kind, index, pixels)
         if under.any():

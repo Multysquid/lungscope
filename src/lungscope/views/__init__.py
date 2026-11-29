@@ -26,13 +26,20 @@ Public interface
   - ``paint(step)`` draws a time step; ``set_units_visible`` and ``set_lung_visible`` toggle
     parts; ``element_at(event, at)`` tells which element a click hits (``at``: where the
     pointer was in the view). The overview's lines and dots are picked within a few pixels.
-  - ``update_view()`` sends the changes to the browser; call it after ``show``, ``paint`` or a
-    visibility change. The server renders an image of the view only in server rendering, and a
-    page that opens gets the whole scene.
+  - ``set_window(window)`` shows only the elements whose values reach into a value window
+    (``window`` as the legend's slider gives it; ``is_window`` tells whether it is the one
+    shown); hidden elements cannot be picked. ``set_dynamic(on)`` lets the colors span the
+    values drawn now, at this time step and within the window (``dynamic``, on to begin with),
+    or the whole range. Both, and ``paint`` where they make the step change it, return the new
+    legend, else None.
+  - ``update_view()`` sends the changes to the browser; call it after ``show``, ``paint``,
+    ``set_window``, ``set_dynamic`` or a visibility change. The server renders an image of the
+    view only in server rendering, and a page that opens gets the whole scene.
 - ``add_scene_view(scene, click)``: the scene's view in the page, rendered in the browser
   (server rendering from the view's menu); ``click(event, moved, at)``.
 - ``add_legend()``: the legend of the coloring (state variable ``legend``); on an overview it
-  notes what is drawn as lines and dots.
+  notes what is drawn as lines and dots. Its slider sets the value window (``value_window``),
+  its switch in the top right corner the dynamic range (``dynamic_range``).
 - ``run_chart(times, runs, label, unit, revision)``: the plot of one element's runs over time;
   a ``RunChart`` with ``figure`` (a Plotly figure as plain data, without a time marker),
   ``times`` and ``readouts`` (one per time step), or None if no run has a value.

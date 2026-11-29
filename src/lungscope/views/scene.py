@@ -1,14 +1,21 @@
 """The 3D scene of a lung model: airway tree, terminal units and the lung surface around them.
 
 ``LungScene`` holds the PyVista plotter and draws the scene for the selections the app hands
-it: the coloring (``show``), the time step (``paint``), which parts are visible, and which
-element a click hits (``element_at``). ``add_scene_view`` puts the scene into the page.
+it: the coloring (``show``), the time step (``paint``), the value window and the dynamic color
+range (``set_window``, ``set_dynamic``), which parts are visible, and which element a click hits
+(``element_at``). ``add_scene_view`` puts the scene into the page.
 
 A large tree is drawn as an overview (see ``overview``) whose actors are made once: a new
-coloring or time step only gives them new values and a new lookup table, so their points,
-normals and cells stay the same objects, and the browser view gets only the new values. Its lines
-and dots are too thin to be hit by a line of sight, so a click on it is picked in pixels of the
-view (see ``picking``). A smaller tree is drawn whole, and a new coloring makes its actors anew.
+coloring or time step only gives them new values and a new lookup table, so their points and
+normals stay the same objects, and the browser view gets only the new values. Its lines and dots
+are too thin to be hit by a line of sight, so a click on it is picked in pixels of the view (see
+``picking``). A smaller tree is drawn whole, and a new coloring makes its actors anew.
+
+A value window shows only the elements whose values reach into it. Parts colored point by point
+(the overview's, and a tree's drawn whole that a quantity over time colors) keep their points
+and values and draw the cells of the shown elements only (``DrawnCells``), anew whenever the
+window or, for a quantity over time, the time step changes; a part left without cells is hidden.
+A tree drawn whole in a constant coloring is drawn anew. Hidden elements cannot be picked.
 """
 
 from collections.abc import Sequence
@@ -32,16 +39,23 @@ from lungscope.views.coloring import (
     color_parts,
     color_spec,
     drawn_values,
+    dynamic_range,
     element_positions,
+    element_values,
+    field_dynamic_range,
     field_legend,
     field_lookup,
+    field_range,
     field_style,
+    field_values,
     log_scale_from,
     lookup,
     lookup_table,
     point_values,
+    shown_elements,
+    window_values,
 )
-from lungscope.views.geometry import build_geometry, unit_mask
+from lungscope.views.geometry import DrawnCells, build_geometry, unit_mask
 from lungscope.views.lung_shape import (
     LUNG_COLOR,
     LUNG_OPACITY,
@@ -96,9 +110,9 @@ class LungScene:
     tree is drawn as an overview (``build_overview``, for a mesh of LINE cells) or whole; by
     default a large tree (``is_large``) is drawn as an overview. The scene starts colored by
     DEFAULT_COLOR_BY (or the first choice), seen from the front and framed on all that is drawn;
-    an overview is framed on the tree alone, without the lung. A quantity over time takes the
-    color range of the shown time step until ``set_range_per_step(False)``; ``legend`` is the
-    legend of what is shown.
+    an overview is framed on the tree alone, without the lung. The colors start with the dynamic
+    range (``dynamic``, see ``set_dynamic``): a quantity over time takes the color range of the
+    shown time step. ``legend`` is the legend of what is shown.
     """
 
     def __init__(
@@ -148,9 +162,15 @@ class LungScene:
         # parts colored point by point: (actor, drawn mesh, element and position per point); the
         # overview's parts, or those of a tree drawn whole that a field colors
         self._painted = []
+        self._cells = {}  # the DrawnCells of each painted actor
         self._field = None
+        self._spec = None  # the ColorSpec of a constant coloring
         self._step = 0
-        self.range_per_step = True  # a field's colors span the shown step's values, not all steps'
+        self._window = None  # the values the value window spans; None: every element is shown
+        self._shown = None  # per element: which ones the value window shows; None: all
+        self._table = None  # the painted parts' lookup table: (coloring, range) it was made for
+        self._drawn = None  # a tree drawn whole: for which (shown, range) its parts were made
+        self.dynamic = True  # whether the colors span the values drawn now (see set_dynamic)
         if self.overview is not None:
             self._add_overview()
         self.color_by = DEFAULT_COLOR_BY if DEFAULT_COLOR_BY in self.options else self.options[0]
@@ -175,71 +195,80 @@ class LungScene:
     def show(self, name: str) -> dict | None:
         """Color the airways and terminal units by one "Color by" choice; returns its legend.
 
-        A quantity over time is drawn at the current time step (see ``paint``). The overview of a
-        large tree keeps its actors (see ``_recolor``), and its legend notes what it draws as
-        lines and dots (``note``).
+        A quantity over time is drawn at the current time step (see ``paint``). The value window
+        opens to the whole range again; the dynamic range stays on or off. The overview of a large
+        tree keeps its actors (see ``_recolor``), and its legend notes what it draws as lines and
+        dots (``note``).
         """
-        if self.overview is not None:
-            return self._set_legend(self._recolor(name))
-        for group in self._actors.values():
-            for actor in group:
-                self.plotter.remove_actor(actor, render=False)
-            group.clear()
-        self._painted.clear()
         self.color_by = name
         self._field = self.fields.get(name)
+        self._spec = None if self._field is not None else color_spec(self.mesh, name)
+        self._window = None
+        self._table = None
+        if self.overview is None:
+            self._clear()
+            if self._field is not None:
+                self._add_field_parts()
+        else:
+            self._recolor()
         if self._field is not None:
-            for group, piece in self.pieces:
-                if piece is None or piece.n_cells == 0:
-                    continue
-                part = piece.copy()
-                part.point_data[FIELD_ARRAY] = np.zeros(part.n_points)
-                actor = self.plotter.add_mesh(part, render=False, **field_style(self._field, self._range_step))
-                # Smooth shading draws a copy with normals; make that copy the mapper's input, so
-                # a new array set on it (see paint) reaches the drawing.
-                drawn = actor.mapper.dataset
-                actor.mapper.dataset = drawn
-                positions = element_positions(drawn, self.mesh, at_start=group == "units")
-                self._painted.append((actor, drawn, *positions))
-                self._add(group, actor)
-            self.paint(self._step)
-            return self._set_legend(field_legend(self._field, self._range_step))
-        spec = color_spec(self.mesh, name)
-        for group, piece in self.pieces:
-            for part in color_parts(spec, piece):
-                self._add(group, self.plotter.add_mesh(part.mesh, render=False, **part.kwargs))
-        return self._set_legend(color_legend(spec))
+            self._paint_values()
+        self._update()
+        return self.legend
 
-    def paint(self, step: int) -> None:
+    def paint(self, step: int) -> dict | None:
         """Put the shown quantity's values of time step ``step`` on the geometry.
 
         Every step gets a new array instead of overwriting the old one: the browser caches arrays
         by a hash of their content and fetches them later, and the server answers from the array
-        object the hash was made for, so an array must not change after it was sent. With the
-        range per step, the colors and the legend get that step's range as well.
+        object the hash was made for, so an array must not change after it was sent. A value
+        window shows the elements whose values of this step reach into it, and the dynamic range
+        spans the values of this step: returns the legend where that changed it, else None.
         """
         self._step = int(step)
         if self._field is None:
-            return
-        for actor, drawn, element, position in self._painted:
-            drawn.point_data[FIELD_ARRAY] = drawn_values(self._field, self._step, element, position)
-            actor.mapper.Update()  # the browser view sends the mapper's input without rendering first
-        if self.range_per_step:
-            self._map_values(field_lookup(self._field, self._step))
-            self._set_legend(field_legend(self._field, self._step))
+            return None
+        self._paint_values()
+        if self._window is None and not self.dynamic:
+            return None
+        before = self.legend
+        self._update()
+        return self.legend if self.legend != before else None
 
-    def set_range_per_step(self, per_step: bool) -> dict | None:
-        """Let a quantity's colors span the shown step's values (True) or all steps'; returns the legend."""
-        self.range_per_step = bool(per_step)
-        if self._field is not None:
-            self._map_values(field_lookup(self._field, self._range_step))
-            self._set_legend(field_legend(self._field, self._range_step))
-        return self.legend
+    def set_window(self, window) -> dict | None:
+        """Show only the elements whose values reach into a value window; returns the legend, or
+        None if nothing changed.
 
-    @property
-    def _range_step(self) -> int | None:
-        """The time step whose values a quantity's colors span; None: those of all steps."""
-        return self._step if self.range_per_step else None
+        ``window`` is [first, last] as the legend's slider gives it (see ``color_legend`` and
+        ``field_legend``): values, on a log scale in the bar's units, or for one block per value
+        the index of the first and last block shown. A window over the whole range shows every
+        element, also those for which the coloring is not defined; an end of the slider leaves
+        that side open (see ``window_values``).
+        """
+        values = window_values(self.legend, window)
+        if values == self._window:
+            return None
+        self._window = values
+        return self.legend if self._update() else None
+
+    def is_window(self, window) -> bool:
+        """Whether a value window (as for ``set_window``) is the one the scene shows."""
+        return window_values(self.legend, window) == self._window
+
+    def set_dynamic(self, dynamic: bool) -> dict | None:
+        """Turn the dynamic range on or off; returns the legend, or None if nothing changed.
+
+        With the dynamic range the colors span the values drawn now: those of the shown elements,
+        at this time step, within the value window; for a quantity over time between the quantiles
+        RANGE_QUANTILES, as ``field_range`` takes them for a step. A spread still starts at zero,
+        values of both signs stay centered on zero, blocks of one color per value keep their
+        colors. Without it, the colors span the coloring's whole range, the same at every step.
+        """
+        dynamic = bool(dynamic)
+        if dynamic == self.dynamic:
+            return None
+        self.dynamic = dynamic
+        return self.legend if self._update() else None
 
     def _set_legend(self, legend: dict | None) -> dict | None:
         """Make ``legend`` the scene's legend, with the overview's note after its own; returns it."""
@@ -250,8 +279,7 @@ class LungScene:
 
     def set_units_visible(self, visible: bool) -> None:
         self.units_visible = bool(visible)
-        for actor in self._actors["units"]:
-            actor.SetVisibility(self.units_visible)
+        self._set_visibility()
 
     def set_lung_visible(self, visible: bool) -> None:
         if self.lung_actor is not None:
@@ -277,13 +305,13 @@ class LungScene:
         parts = ["airways", "units"] if self.units_visible else ["airways"]
         if self.overview is not None:
             view = self._click_view(event, at)
-            return None if view is None else self.picker.pick(view, parts)
+            return None if view is None else self.picker.pick(view, parts, shown=self._shown)
         if not isinstance(event, dict):
             return None
         ray = click_ray(event, self.plotter)
         if ray is None:
             return None
-        return self.picker.pick(*ray, parts)
+        return self.picker.pick(*ray, parts, shown=self._shown)
 
     def update_view(self) -> None:
         """Send the scene's changes to the browser; the server renders an image only in server rendering."""
@@ -316,6 +344,108 @@ class LungScene:
             actor.SetVisibility(self.units_visible)
         self._actors[group].append(actor)
 
+    def _set_visibility(self) -> None:
+        """Show the actors of the visible parts that draw something: terminal units only while they
+        are switched on, and no part whose cells the value window all hides (see ``DrawnCells``)."""
+        for group, actors in self._actors.items():
+            for actor in actors:
+                cells = self._cells.get(actor)
+                drawn = cells is None or not cells.empty
+                actor.SetVisibility(drawn and (group != "units" or self.units_visible))
+
+    def _clear(self) -> None:
+        """Remove the actors of a tree drawn whole."""
+        for group in self._actors.values():
+            for actor in group:
+                self.plotter.remove_actor(actor, render=False)
+            group.clear()
+        self._painted.clear()
+        self._cells.clear()
+        self._drawn = None
+
+    def _add_field_parts(self) -> None:
+        """The parts of a tree drawn whole that a field colors, point by point (see ``paint``)."""
+        for group, piece in self.pieces:
+            if piece is None or piece.n_cells == 0:
+                continue
+            part = piece.copy()
+            part.point_data[FIELD_ARRAY] = np.zeros(part.n_points)
+            actor = self.plotter.add_mesh(part, render=False, **field_style(self._field))
+            # Smooth shading draws a copy with normals; make that copy the mapper's input, so
+            # a new array set on it (see paint) reaches the drawing.
+            drawn = actor.mapper.dataset
+            actor.mapper.dataset = drawn
+            positions = element_positions(drawn, self.mesh, at_start=group == "units")
+            self._painted.append((actor, drawn, *positions))
+            self._cells[actor] = DrawnCells(drawn)
+            self._add(group, actor)
+
+    def _paint_values(self) -> None:
+        """Put the field's values of the current time step on the parts colored point by point."""
+        for actor, drawn, element, position in self._painted:
+            drawn.point_data[FIELD_ARRAY] = drawn_values(self._field, self._step, element, position)
+            actor.mapper.Update()  # the browser view sends the mapper's input without rendering first
+
+    def _ranges(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """The smallest and the largest value each element draws now; None for the solid color."""
+        if self._field is not None:
+            return field_values(self._field, self._step, self.units)
+        values = element_values(self._spec)
+        return None if values is None else (values, values)
+
+    def _color_range(self, ranges, shown) -> tuple[float, float] | None:
+        """The values the colors span now (see ``set_dynamic``); None: the coloring's own range."""
+        if self._field is not None:
+            if not self.dynamic:
+                return field_range(self._field)
+            if self._window is not None:
+                window = field_dynamic_range(self._field, self._step, self.units, shown, self._window)
+                if window is not None:
+                    return window
+            return field_range(self._field, self._step)
+        if not self.dynamic or self._window is None or self._spec.n_classes:
+            return None
+        return dynamic_range(*ranges, shown, self._window)
+
+    def _update(self) -> bool:
+        """Draw the elements the value window shows, in the color range that the dynamic range
+        asks for, and make the legend; returns whether the drawing or the legend changed.
+
+        A tree drawn whole in a constant coloring is drawn anew; parts colored point by point keep
+        their actors, draw the cells of the shown elements, and get a new lookup table where the
+        range changed.
+        """
+        ranges = self._ranges()
+        shown = None if ranges is None else shown_elements(*ranges, self._window)
+        clim = None if ranges is None else self._color_range(ranges, shown)
+        self._shown = shown
+        changed = False
+        if self.overview is None and self._field is None:
+            drawn = (None if shown is None else shown.tobytes(), clim)
+            if drawn != self._drawn:
+                self._clear()
+                for group, piece in self.pieces:
+                    for part in color_parts(self._spec, piece, shown, clim):
+                        self._add(group, self.plotter.add_mesh(part.mesh, render=False, **part.kwargs))
+                self._drawn = drawn
+                changed = True
+        else:
+            for actor, *_ in self._painted:
+                changed |= self._cells[actor].keep(shown)
+            self._set_visibility()
+            table = (self.color_by, clim)
+            if table != self._table:
+                self._table = table
+                self._map_values(clim)
+                changed = True
+        if self._field is not None:
+            legend = field_legend(self._field, clim=clim)
+        else:
+            legend = color_legend(self._spec, clim=clim)
+        before = self.legend
+        self._set_legend(legend)
+        return changed or self.legend != before
+
     def _add_overview(self) -> None:
         """Add an actor for each part of the overview, once; a coloring only changes their values.
 
@@ -337,35 +467,35 @@ class LungScene:
             drawn = actor.mapper.dataset
             actor.mapper.dataset = drawn
             self._painted.append((actor, drawn, part.element, part.position))
+            self._cells[actor] = DrawnCells(drawn)
             self._add(group, actor)
 
-    def _recolor(self, name: str) -> dict | None:
+    def _recolor(self) -> None:
         """``show`` for the overview: its actors stay, and get new values and a new lookup table.
 
-        The values per point (FIELD_ARRAY) and the lookup table color as a tree drawn whole is
-        colored: a field as ``field_style`` does (see ``paint``), a constant coloring as
-        ``color_parts`` does, from each element's value, with NaN (gray) where it is not defined.
-        The solid color turns the values off.
+        The values per point (FIELD_ARRAY) and the lookup table (see ``_map_values``) color as a
+        tree drawn whole is colored: a field as ``field_style`` does (see ``paint``), a constant
+        coloring as ``color_parts`` does, from each element's value, with NaN (gray) where it is
+        not defined. The solid color turns the values off.
         """
-        self.color_by = name
-        self._field = self.fields.get(name)
+        if self._field is not None or self._spec.values is None:
+            return
+        for actor, drawn, element, _ in self._painted:
+            drawn.point_data[FIELD_ARRAY] = point_values(self._spec, element)
+            actor.mapper.Update()
+
+    def _map_values(self, clim: tuple[float, float] | None = None) -> None:
+        """Color the parts colored point by point by their values, through the lookup table of the
+        coloring, over ``clim`` (values) or the coloring's own range; the solid color turns the
+        values off."""
         if self._field is not None:
-            self._map_values(field_lookup(self._field, self._range_step))
-            self.paint(self._step)
-            return field_legend(self._field, self._range_step)
-        spec = color_spec(self.mesh, name)
-        if spec.values is None:
+            table = field_lookup(self._field, clim=clim)
+        elif self._spec.values is not None:
+            table = lookup_table(**lookup(self._spec, clim))
+        else:
             for actor, *_ in self._painted:
                 actor.mapper.scalar_visibility = False
-            return color_legend(spec)
-        self._map_values(lookup_table(**lookup(spec)))
-        for actor, drawn, element, _ in self._painted:
-            drawn.point_data[FIELD_ARRAY] = point_values(spec, element)
-            actor.mapper.Update()
-        return color_legend(spec)
-
-    def _map_values(self, table: pv.LookupTable) -> None:
-        """Color the overview's parts by their values, through ``table`` over its range."""
+            return
         for actor, *_ in self._painted:
             actor.mapper.lookup_table = table
             actor.mapper.scalar_range = table.scalar_range

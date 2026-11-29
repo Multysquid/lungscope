@@ -13,16 +13,23 @@ from lungscope.views.coloring import (
     RANGE_QUANTILES,
     UNCERTAINTY_COLORMAP,
     EndField,
+    color_legend,
+    color_spec,
     colormap_colors,
     drawn_values,
+    dynamic_range,
     end_field_values,
+    field_dynamic_range,
     field_legend,
     field_range,
+    field_values,
     log_scale_from,
     log_ticks,
     scaled,
+    shown_elements,
+    window_values,
 )
-from lungscope.views.geometry import build_geometry, mesh_nodes, tube_radii
+from lungscope.views.geometry import DrawnCells, build_geometry, mesh_nodes, tube_radii
 from lungscope.views.lung_shape import analyse_tree, front_view, lung_surface
 from lungscope.views.picking import ElementPicker
 from lungscope.views.run_chart import figure_at, run_chart
@@ -127,6 +134,164 @@ def test_drops_whose_sizes_span_decades_get_a_log_scale():
     narrow = 1.0 + np.linspace(0.0, 1.0, 101)  # sizes of 1 to 2 Pa: linear
     assert _field(TimeQuantity("d", "d", narrow[None], narrow[None], signed=True), np.zeros(101, dtype=bool)).log_from is None
     assert log_scale_from(np.array([0.0, np.nan])) is None
+
+    # the value window's slider runs in the bar's units over all steps; its ends leave a side open
+    assert legend["log_from"] == field.log_from
+    whole = field_legend(field)
+    span = whole["range"]
+    assert (span["min"], span["max"]) == pytest.approx(tuple(scaled(field, field_range(field))))
+    assert not whole["zoomed"]
+    assert window_values(whole, [span["min"], span["max"]]) is None
+    assert window_values(whole, [1.0, span["max"]]) == (pytest.approx(0.009), np.inf)  # back from the bar's units
+    assert window_values(whole, [span["min"], -2.0]) == (-np.inf, pytest.approx(-0.099))
+
+
+def test_a_value_window_shows_the_elements_whose_values_reach_into_it():
+    low, high = np.array([0.0, 2.0, 5.0, np.nan]), np.array([1.0, 4.0, 5.0, np.nan])
+    assert shown_elements(low, high, None) is None  # no window: everything, also what has no value
+    np.testing.assert_array_equal(shown_elements(low, high, (3.0, 5.0)), [False, True, True, False])
+    np.testing.assert_array_equal(shown_elements(low, high, (1.0, 2.0)), [True, True, False, False])  # ends count
+    np.testing.assert_array_equal(shown_elements(low, high, (-np.inf, 0.5)), [True, False, False, False])
+
+    assert dynamic_range(low, high) == (0.0, 5.0)
+    assert dynamic_range(low, high, shown_elements(low, high, (3.0, 5.0)), (3.0, 5.0)) == (3.0, 5.0)
+    # cut to the window below, and up to the largest value shown, 4, above
+    assert dynamic_range(low, high, shown_elements(low, high, (0.5, 4.5)), (0.5, 4.5)) == (0.5, 4.0)
+    assert dynamic_range(low, high, np.array([False, False, True, False])) is None  # one value only
+    assert dynamic_range(low, high, np.zeros(4, dtype=bool)) is None  # nothing shown
+
+    start, end = np.array([[1.0, 3.0, 2.0]]), np.array([[2.0, 1.0, 900.0]])
+    lo, hi = field_values(EndField("f", start, end, 0.0, 3.0), 0, np.array([False, False, True]))
+    np.testing.assert_array_equal(lo, [1.0, 1.0, 2.0])  # a terminal unit draws its first end's value only
+    np.testing.assert_array_equal(hi, [2.0, 3.0, 2.0])
+
+
+def test_the_dynamic_range_of_a_field_spans_what_the_window_shows():
+    across = np.linspace(0.0, 100.0, 101)[None]  # one step, 101 airways of one value each
+    units = np.zeros(101, dtype=bool)
+    pressure = _field(TimeQuantity("p", "p", across, across), units)
+    shown = across[0] >= 50.0
+    low, high = RANGE_QUANTILES
+
+    def drawn(values):  # both ends of every airway, as the field's ranges take them
+        return np.concatenate([values, values])
+
+    lo, hi = field_dynamic_range(pressure, 0, units, shown, (50.0, np.inf))
+    assert (lo, hi) == pytest.approx(tuple(np.quantile(drawn(across[0, 50:]), [low, high])))  # of the shown values
+    assert field_dynamic_range(pressure, 0, units, shown, (50.0, 60.0))[1] == 60.0  # cut to the window
+    spread = _field(TimeQuantity("s", "s", across, across, uncertain=True), units)
+    assert field_dynamic_range(spread, 0, units, shown, (-np.inf, np.inf))[0] == 0.0  # a spread from zero up
+    drop = _field(TimeQuantity("d", "d", across - 50.0, across - 50.0, signed=True), units)
+    lo, hi = field_dynamic_range(drop, 0, units, across[0] <= 60.0, (-np.inf, 10.0))
+    assert lo == -hi and hi == pytest.approx(np.quantile(np.abs(drawn(across[0, :61] - 50.0)), high))  # centered on zero
+    assert field_dynamic_range(drop, 0, units, across[0] < 60.0, (-5.0, 5.0)) == (-5.0, 5.0)
+    assert field_dynamic_range(pressure, 0, units, np.zeros(101, dtype=bool), (50.0, 60.0)) is None
+
+
+def blocked_tree(depth: int) -> pv.UnstructuredGrid:
+    """binary_tree(depth) with 4C's block_id (2 for terminal units), so that their radius 0 is not defined."""
+    mesh = binary_tree(depth)
+    mesh.cell_data["block_id"] = np.where(np.asarray(mesh.cell_data["v0"]) > 0, 2, 1)
+    return mesh
+
+
+def test_the_legend_carries_the_value_window_and_the_dynamic_range():
+    mesh = blocked_tree(4)
+    radius = color_legend(color_spec(mesh, "radius"))  # 0 on the terminal units: not defined there
+    span = radius["range"]
+    assert (span["min"], span["max"], span["step"]) == (pytest.approx(0.7**3), 1.0, 0)
+    assert radius["dynamic"] and not radius["classes"] and not radius["zoomed"]
+    assert window_values(radius, [span["min"], 1.0]) is None  # the whole range shows everything
+    assert window_values(radius, [0.9, 0.5]) == (0.5, 0.9)
+    assert window_values(radius, None) is None
+    dynamic = color_legend(color_spec(mesh, "radius"), clim=(0.5, 0.9))  # the bar spans the dynamic range
+    assert dynamic["zoomed"] and dynamic["range"] == span  # the slider keeps the whole range
+    assert [tick["label"] for tick in dynamic["ticks"]] == ["0.5", "0.6", "0.7", "0.8", "0.9"]
+    assert [tick["pos"] for tick in dynamic["ticks"]] == pytest.approx([0, 25, 50, 75, 100])
+
+    blocks = color_legend(color_spec(mesh, "generation"))  # -1 on the units, 0 to 3 on the airways
+    assert blocks["classes"] == ["-1", "0", "1", "2", "3"]
+    assert blocks["range"] == {"min": 0, "max": 4, "step": 1} and not blocks["dynamic"]
+    assert window_values(blocks, [1, 2]) == (0.0, 1.0)  # the blocks' values, not their places
+    assert window_values(blocks, [0, 4]) is None
+
+
+def test_drawn_cells_draw_those_of_the_shown_elements():
+    piece = pv.PolyData(np.eye(3), verts=[1, 2], lines=[2, 0, 1, 2, 1, 2])
+    piece.cell_data["element_index"] = [2, 0, 1]  # the vertex comes first: VTK orders verts, lines, ...
+    piece.point_data["value"] = [1.0, 2.0, 3.0]
+    cells = DrawnCells(piece)
+    assert not piece.cell_data.keys()  # the cells come and go; what is drawn are the point values
+    assert not cells.empty
+    assert cells.keep(np.array([False, True, False]))
+    assert (piece.n_verts, piece.n_lines) == (0, 1) and not cells.empty
+    np.testing.assert_array_equal(piece.lines, [2, 1, 2])
+    assert not cells.keep(np.array([False, True, False]))  # the same again: nothing changes
+    assert cells.keep(np.zeros(3, dtype=bool)) and cells.empty and piece.n_points == 3
+    assert cells.keep(None) and not cells.empty
+    assert (piece.n_verts, piece.n_lines, piece.n_points) == (1, 2, 3)
+    np.testing.assert_array_equal(piece.lines, [2, 0, 1, 2, 1, 2])
+    assert not cells.keep(None)
+
+
+def test_a_value_window_hides_elements_of_a_tree_drawn_whole():
+    mesh = blocked_tree(4)
+    members = np.ones((2, 2, mesh.n_cells))  # (run, time, element), for a scene that picks
+    pressure = TimeQuantity("pressure (mean)", "pressure [Pa]", members[0], members[0], members=members, unit="Pa")
+    scene = LungScene(mesh, times=[0.1, 0.2], quantities=[pressure])
+    whole = scene.show("radius")["range"]
+    ends = np.asarray(mesh.points)[np.asarray(mesh.cell_connectivity).reshape(-1, 2)]
+    through = {k: [ends[k].mean(axis=0) + [0, -50, 0], ends[k].mean(axis=0) + [0, 50, 0]] for k in (0, 1)}
+    assert scene.element_at({"mode": "local", "ray": through[0]}) == 0
+    units = sum(actor.mapper.dataset.n_cells for actor in scene._actors["units"])  # gray: not defined
+
+    assert scene.set_window([0.75, 0.85])["range"] == whole  # the radius 0.8 only: element 1
+    drawn = np.concatenate([actor.mapper.dataset.cell_data["element_index"] for actor in scene._actors["airways"]])
+    assert set(np.unique(drawn)) == {1}
+    assert scene._actors["units"] == []  # radius is not defined on terminal units: hidden too
+    assert scene.element_at({"mode": "local", "ray": through[0]}) is None  # hidden elements are not picked
+    assert scene.element_at({"mode": "local", "ray": through[1]}) == 1
+    assert scene.set_window([0.75, 0.85]) is None  # nothing changed
+    colors = scene._actors["airways"][0].mapper.lookup_table.scalar_range
+    assert colors == pytest.approx((whole["min"], whole["max"]))  # one value shown: no range of its own
+    assert scene.set_window([0.75, 1.0]) is not None  # 0.8 and 1.0: the colors span them
+    assert scene._actors["airways"][0].mapper.lookup_table.scalar_range == pytest.approx((0.8, 1.0))
+    scene.set_dynamic(False)
+    assert scene._actors["airways"][0].mapper.lookup_table.scalar_range == pytest.approx((whole["min"], whole["max"]))
+
+    scene.set_window([whole["min"], whole["max"]])  # the whole range: everything again
+    assert units > 0 and sum(actor.mapper.dataset.n_cells for actor in scene._actors["units"]) == units
+    assert scene.element_at({"mode": "local", "ray": through[0]}) == 0
+
+
+def test_the_dynamic_range_follows_the_values_of_the_time_step(tree):
+    members = np.array([[[1.0, 2.0], [3.0, 4.0]], [[1.5, 2.5], [3.5, 4.5]]])  # (run, time, element)
+    mean = members.mean(axis=0)  # step 0: 1.25, 2.25; step 1: 3.25, 4.25
+    pressure = TimeQuantity("pressure (mean)", "pressure [Pa]", mean, mean + 1, members=members, unit="Pa")
+    scene = LungScene(tree, times=[0.1, 0.2], quantities=[pressure])
+    field = scene.fields["pressure (mean)"]
+    scene.show("pressure (mean)")
+    (airway, *_), (unit, *_) = scene._painted
+    assert scene.dynamic and scene.paint(1)["zoomed"]  # the range of step 1
+    assert airway.mapper.lookup_table.scalar_range == pytest.approx(field_range(field, 1))
+
+    legend = scene.set_dynamic(False)
+    assert airway.mapper.lookup_table.scalar_range == pytest.approx(field_range(field))
+    assert not legend["zoomed"] and scene.paint(0) is None  # the same at every step
+    scene.set_dynamic(True)
+    scene.paint(1)
+
+    cells = (airway.mapper.dataset.n_cells, unit.mapper.dataset.n_cells)
+    span = scene.legend["range"]
+    scene.set_window([4.0, span["max"]])  # both reach into it at step 1: airway 3.25 to 4.25, unit 4.25
+    assert (airway.mapper.dataset.n_cells, unit.mapper.dataset.n_cells) == cells
+    assert airway.mapper.lookup_table.scalar_range[0] == pytest.approx(4.0)  # within the window
+    scene.paint(0)  # neither does at step 0
+    assert airway.mapper.dataset.n_cells == unit.mapper.dataset.n_cells == 0
+    assert not airway.GetVisibility() and not unit.GetVisibility()  # parts without cells are hidden
+    assert scene.element_at({"mode": "local", "ray": [[-50, 0, -14], [50, 0, -14]]}) is None
+    scene.paint(1)
+    assert airway.GetVisibility() and unit.GetVisibility()
 
 
 def test_log_ticks_where_no_power_of_ten_fits():

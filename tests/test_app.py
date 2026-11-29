@@ -22,6 +22,7 @@ from lungscope.views.coloring import (
     end_field_values,
     field_legend,
     field_range,
+    field_values,
 )
 from lungscope.views.picking import ViewPoint
 
@@ -253,8 +254,9 @@ def test_time_step_recolors_and_switches_hide():
 def test_the_color_range_follows_the_time_step_or_spans_all_steps():
     server, scene, layout = viewer("test_color_range")
     state = server.state
-    assert 'v-model="color_range"' in layout.html and "legend.over_time" in layout.html
-    assert state.color_range == "step" and "over_time" not in state.legend  # generation: no choice of range
+    assert 'v-model="dynamic_range"' in layout.html and "VSwitch" in layout.html
+    assert state.dynamic_range is True and "over_time" not in state.legend  # the dynamic range is on
+    assert not state.legend["dynamic"]  # generation: one color per value, no dynamic range
     send(state, color_by="pressure (mean)")
     field = scene.fields["pressure (mean)"]
     assert state.legend == field_legend(field, 0) and state.legend["over_time"]
@@ -267,13 +269,105 @@ def test_the_color_range_follows_the_time_step_or_spans_all_steps():
     assert state.legend == field_legend(field, 2)  # the range of step 2
     assert table_range() == [field_range(field, 2)] * len(scene._painted)
 
-    send(state, color_range="all")
+    send(state, dynamic_range=False)
     assert state.legend == field_legend(field) and table_range() == [field_range(field)] * len(scene._painted)
+    assert not state.legend["zoomed"]  # the bar spans the slider's range
     send(state, time_index=1)
     assert state.legend == field_legend(field)  # the same at every step
     assert table_range() == [field_range(field)] * len(scene._painted)
-    send(state, color_by="radius", color_range="step")
-    assert state.legend["title"] == "radius"  # a coloring constant over time keeps its range
+    send(state, color_by="radius", dynamic_range=True)
+    assert state.legend["title"] == "radius" and not state.legend["zoomed"]  # without a window: its whole range
+
+
+def slide(state, scene, *windows) -> int:
+    """Move the value window's slider through ``windows``, all at once as while it is dragged, and wait
+    until the last is drawn; returns how often the scene drew a window."""
+    drawn = []
+    set_window = scene.set_window
+
+    def counted(window):
+        drawn.append(list(window))
+        return set_window(window)
+
+    scene.set_window = counted
+
+    async def move():
+        for window in windows:
+            send(state, value_window=list(window))
+        for _ in range(40):
+            await asyncio.sleep(0.05)
+            if scene.is_window(windows[-1]) and drawn:
+                break
+
+    asyncio.run(move())
+    scene.set_window = set_window
+    assert drawn[-1] == list(windows[-1])
+    return len(drawn)
+
+
+def test_the_value_window_hides_elements_and_the_dynamic_range_follows_it():
+    server, scene, layout = viewer("test_window")
+    state = server.state
+    page = layout.html
+    assert "VRangeSlider" in page and 'v-model="value_window"' in page
+    assert state.legend["classes"] == ["-1", "0", "1"]  # generation: -1 on the terminal units
+    assert state.value_window == [0, 2]
+
+    assert slide(state, scene, [0, 1], [1, 1], [1, 2]) == 1  # only the latest window is drawn
+    click(server, THROUGH_UNIT_3)  # generation -1 is hidden now
+    assert state.pick_element is None
+    click(server, THROUGH_AIRWAY_1)
+    assert state.pick_element == 1
+
+    send(state, color_by="pressure (mean)", time_index=2)  # a new coloring opens the window again
+    span = state.legend["range"]
+    assert state.value_window == [span["min"], span["max"]] and state.legend["dynamic"]
+    field = scene.fields["pressure (mean)"]
+    assert (span["min"], span["max"]) == field_range(field)  # the slider spans all steps
+    middle = (span["min"] + span["max"]) / 2
+    slide(state, scene, [middle, span["max"]])  # the end of the slider leaves the top open
+    high = field_values(field, 2, scene.units)[1]
+    np.testing.assert_array_equal(scene._shown, high >= middle)
+    airway = scene._painted[0][0]
+    assert airway.mapper.lookup_table.scalar_range[0] >= middle  # the colors span the window at most
+    assert state.legend["zoomed"]
+    send(state, dynamic_range=False)
+    assert airway.mapper.lookup_table.scalar_range == field_range(field)
+    np.testing.assert_array_equal(scene._shown, high >= middle)  # the window stays
+
+
+def test_a_value_window_on_a_large_tree_keeps_its_actors_and_draws_fewer_cells():
+    server = get_server("test_large_window", client_type="vue3")
+    study = tree_study()
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    build_viewer(server, scene, "tree (2 samples)")
+    server.state.ready()
+    state = server.state
+    send(state, color_by="radius")
+    actors = list(scene.plotter.renderer.actors.values())
+    (tubes, *_), (lines, *_), (dots, *_) = scene._painted
+    points = [actor.mapper.dataset.n_points for actor in (tubes, lines, dots)]
+    radii = scene.overview.radii
+    thick = float(radii[scene.overview.is_tube].min())  # the tubes only
+    slide(state, scene, [thick, state.legend["range"]["max"]])
+    assert all(a is b for a, b in zip(scene.plotter.renderer.actors.values(), actors, strict=True))
+    assert [actor.mapper.dataset.n_points for actor in (tubes, lines, dots)] == points  # the points stay
+    assert lines.mapper.dataset.n_cells == np.count_nonzero(radii[scene.overview.lines.element[0::2]] >= thick)
+    assert dots.mapper.dataset.n_cells == 0  # radius is not defined on terminal units
+    assert not dots.GetVisibility() and tubes.GetVisibility()  # trame-vtk would drop a part without cells
+    send(state, show_units=False)
+    send(state, show_units=True)
+    assert not dots.GetVisibility()  # the switch shows the terminal units the window shows, none
+    event, at = pointing_at(scene, [0.0, 0.0, -5.0])
+    click(server, event, at=at)
+    assert state.pick["title"] == "Airway 0 · generation 0"
+    send(state, pick=None, pick_element=None)
+    event, at = pointing_at(scene, scene.overview.dots.mesh.points[0])
+    assert not scene.units[scene.element_at(event, at) or 0]  # the hidden dot is not picked
+
+    send(state, color_by="generation")  # the window opens again: every cell is drawn
+    assert lines.mapper.dataset.n_cells == scene.overview.lines.mesh.n_cells
+    assert dots.mapper.dataset.n_cells == scene.overview.dots.mesh.n_cells and dots.GetVisibility()
 
 
 def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
