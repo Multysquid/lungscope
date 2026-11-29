@@ -176,10 +176,12 @@ def expansion_quantities(study: xr.Dataset) -> list[TimeQuantity]:
 
 
 def time_quantities(study: xr.Dataset) -> list[TimeQuantity]:
-    """Everything the viewer can show over time, in display order."""
-    if not {"p_1", "p_2"} <= set(study.data_vars):
-        return []
-    return [mean_pressure(study), mean_pressure_differential(study), pressure_std(study)]
+    """Everything the viewer can show over time, in display order: the pressures (where the study
+    has p_1 and p_2), then the expansion of the terminal units (where it has volumes)."""
+    quantities = []
+    if {"p_1", "p_2"} <= set(study.data_vars):
+        quantities += [mean_pressure(study), mean_pressure_differential(study), pressure_std(study)]
+    return quantities + expansion_quantities(study)
 
 
 def _unit(study: xr.Dataset, name: str) -> str:

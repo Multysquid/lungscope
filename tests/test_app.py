@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import pyvista as pv
 import xarray as xr
-from conftest import binary_tree
+from conftest import binary_tree, with_volumes
 from trame.app import get_server
 
 from lungscope.analysis import time_quantities
@@ -232,6 +232,66 @@ def test_popup_follows_the_click_the_time_step_and_the_coloring():
 
     send(state, pick=None, pick_element=None)  # the × button
     assert state.pick is None
+
+
+def test_the_expansion_colors_the_terminal_units_and_a_click_plots_their_runs():
+    """With the volumes 4C writes, the terminal units' expansion V/V₀ is a coloring over time (the
+    airways have none), and a click on a unit plots it in every run."""
+    server = get_server("test_expansion", client_type="vue3")
+    study = with_volumes(tiny_study())
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    build_viewer(server, scene, "tiny (2 samples)")
+    server.state.ready()
+    state = server.state
+    assert state.color_groups[1]["items"] == ["pressure (mean)", "pressure differential (mean)", "expansion (mean)"]
+    assert state.color_groups[2]["items"] == ["pressure (std)", "expansion (std)"]
+
+    send(state, color_by="expansion (mean)", time_index=1)
+    assert state.legend["title"] == "expansion V/V₀, mean of 2 samples"
+    field = scene.fields["expansion (mean)"]
+    for got, (_, _, element, position) in zip(drawn(scene), scene._painted, strict=True):
+        np.testing.assert_allclose(got, end_field_values(field, 1, element, position))
+        assert np.isfinite(got[scene.units[element]]).all() and np.isnan(got[~scene.units[element]]).all()
+
+    click(server, THROUGH_UNIT_3)
+    assert state.pick["title"] == "Terminal unit 3"
+    assert state.pick["subtitle"] == "expansion V/V₀ of 2 runs"
+    assert state.pick["note"] == "V/V₀: the terminal unit's volume over its reference volume."
+    runs = scene.charted["expansion (mean)"].members[:, :, 3]
+    np.testing.assert_allclose(runs, study["volume"].values[:, :, 3] / 1000.0)
+    chart = run_chart(scene.times, runs, "expansion V/V₀", "", revision="x")
+    assert [trace["y"] for trace in state.pick_chart["data"]] == [trace["y"] for trace in figure_at(chart, 1)["data"]]
+    assert state.pick["readout"]["time"] == "t = 0.20 s"
+
+    send(state, color_by="expansion (std)")  # the spread: the popup plots the same runs
+    assert state.legend["title"] == "expansion V/V₀ standard deviation, 2 samples"
+    assert state.pick["subtitle"] == "expansion V/V₀ of 2 runs"
+    click(server, THROUGH_AIRWAY_1)
+    assert state.pick["title"] == "Airway 1 · generation 1"
+    assert state.pick["missing"] == "The expansion V/V₀ is not defined for this element."
+
+
+def test_a_large_trees_dots_take_the_expansion():
+    """An overview draws the terminal units as dots: they show the expansion, its tubes and lines
+    (the airways) are not defined."""
+    server = get_server("test_large_expansion", client_type="vue3")
+    study = with_volumes(tree_study())
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    assert scene.overview is not None
+    build_viewer(server, scene, "tree (2 samples)")
+    server.state.ready()
+    state = server.state
+    send(state, color_by="expansion (mean)", time_index=2)
+    field = scene.fields["expansion (mean)"]
+    values = drawn(scene)
+    for got, (_, _, element, position) in zip(values, scene._painted, strict=True):
+        np.testing.assert_allclose(got, end_field_values(field, 2, element, position))
+    tubes, lines, dots = values
+    assert np.isnan(tubes).all() and np.isnan(lines).all() and np.isfinite(dots).all()
+    assert all(actor.GetVisibility() for actor, *_ in scene._painted)
+    unit = int(np.flatnonzero(scene.units)[0])
+    send(state, pick_element=unit)
+    assert state.pick["subtitle"] == "expansion V/V₀ of 2 runs" and state.pick_chart["data"]
 
 
 def test_time_step_recolors_and_switches_hide():

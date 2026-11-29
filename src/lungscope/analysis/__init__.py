@@ -26,7 +26,8 @@ Public interface
   a terminal unit's volume over its reference volume; NaN on the airways; None without volumes.
 - ``expansion_quantities(study)``: "expansion (mean)" and "expansion (std)" (ddof = 1) over the
   realizations, with every run's expansion as members; an empty list without volumes.
-- ``time_quantities(study)``: all quantities that can be shown over time, in display order.
+- ``time_quantities(study)``: all quantities that can be shown over time, in display order: the
+  pressures, then the expansion.
 - ``terminal_unit_centres(endpoints, reference_volume)``: midpoints of the elements with a
   positive reference volume, e.g. of an input mesh from ``data.read_input``.
 - ``fit_lobes(units, masks, world_from_index)``: the affine transform from the lobe masks' image

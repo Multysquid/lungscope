@@ -33,7 +33,17 @@ def test_reproduces_the_queens_response(study):
 
 
 def test_quantities_for_the_viewer(study):
-    pressure, differential, spread = analysis.time_quantities(study)
+    quantities = {quantity.name: quantity for quantity in analysis.time_quantities(study)}
+    assert list(quantities) == [
+        "pressure (mean)",
+        "pressure differential (mean)",
+        "pressure (std)",
+        "expansion (mean)",
+        "expansion (std)",
+    ]
+    pressure, differential, spread = (
+        quantities[name] for name in ("pressure (mean)", "pressure differential (mean)", "pressure (std)")
+    )
     units = analysis.terminal_units(study)
     assert pressure.start.shape == (50, 23)
     assert pressure.members.shape == (12, 50, 23)

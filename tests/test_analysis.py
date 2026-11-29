@@ -161,3 +161,15 @@ def test_time_quantities():
     assert [quantity.uncertain for quantity in quantities] == [False, False, True]
     assert all(quantity.members.shape == (3, 4, 3) for quantity in quantities)
     assert analysis.time_quantities(synthetic_study().drop_vars("p_2")) == []
+    # with the volumes 4C writes, the expansion follows the pressures
+    study = with_volumes(synthetic_study())
+    names = [quantity.name for quantity in analysis.time_quantities(study)]
+    assert names == [
+        "pressure (mean)",
+        "pressure differential (mean)",
+        "pressure (std)",
+        "expansion (mean)",
+        "expansion (std)",
+    ]
+    names = [quantity.name for quantity in analysis.time_quantities(study.drop_vars(["p_1", "p_2"]))]
+    assert names == ["expansion (mean)", "expansion (std)"]
