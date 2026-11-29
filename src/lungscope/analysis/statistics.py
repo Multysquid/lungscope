@@ -54,3 +54,18 @@ def value_range(*arrays: xr.DataArray | np.ndarray) -> tuple[float, float]:
     if finite.size == 0:
         return 0.0, 0.0
     return float(finite.min()), float(finite.max())
+
+
+def quantile_range(values: np.ndarray, low: float, high: float, axis: int | None = None) -> tuple:
+    """The values at the quantiles ``low`` and ``high`` (0 to 1) of the finite values.
+
+    E.g. a color range that the few most extreme values do not stretch. Over all values (floats),
+    or along ``axis`` (arrays, e.g. one range per time step with ``axis=1`` on (time, element)).
+    NaN where there is no finite value.
+    """
+    values = np.asarray(values, dtype=float)
+    values = np.where(np.isfinite(values), values, np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # a slice without finite values
+        lo, hi = np.nanquantile(values, [low, high], axis=axis)
+    return (float(lo), float(hi)) if axis is None else (lo, hi)

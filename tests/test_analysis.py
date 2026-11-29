@@ -40,6 +40,15 @@ def test_ranges():
     assert analysis.value_range(np.full(3, np.nan)) == (0.0, 0.0)
 
 
+def test_quantile_ranges():
+    values = np.array([[0.0, 1.0, 2.0, 3.0, np.inf], [np.nan, np.nan, np.nan, np.nan, np.nan]])
+    assert analysis.quantile_range(values, 0.0, 1.0) == (0.0, 3.0)  # only the finite values count
+    assert analysis.quantile_range(values, 0.25, 0.75) == (0.75, 2.25)
+    lo, hi = analysis.quantile_range(values, 0.0, 0.5, axis=1)  # per row, e.g. per time step
+    np.testing.assert_array_equal(lo, [0.0, np.nan])  # NaN: a row without values
+    np.testing.assert_array_equal(hi, [1.5, np.nan])
+
+
 def test_terminal_units():
     assert analysis.terminal_units(synthetic_study()).tolist() == [False, False, True]
 

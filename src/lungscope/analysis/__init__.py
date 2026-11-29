@@ -10,6 +10,8 @@ Public interface
   and highest value, and which run has them.
 - ``value_range(*arrays)``: smallest and largest finite value.
 - ``symmetric_range(*arrays)``: a range centered on zero that covers every finite value.
+- ``quantile_range(values, low, high, axis=None)``: the values at two quantiles of the finite
+  values, over all of them or along an axis (e.g. per time step).
 - ``terminal_units(study)``: which entities are terminal units (positive reference volume).
 - ``element_values(study, start_name, end_name)``: each run's value per element (realization,
   time, entity): the middle of an airway, the entrance of a terminal unit.
@@ -43,6 +45,7 @@ from lungscope.analysis.quantities import (
 from lungscope.analysis.statistics import (
     Spread,
     ensemble_mean,
+    quantile_range,
     run_spread,
     symmetric_range,
     value_range,
@@ -58,6 +61,7 @@ __all__ = [
     "mean_pressure",
     "mean_pressure_differential",
     "pressure_std",
+    "quantile_range",
     "run_spread",
     "symmetric_range",
     "terminal_unit_centres",
