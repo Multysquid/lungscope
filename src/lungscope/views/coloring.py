@@ -149,16 +149,19 @@ class Part:
     kwargs: dict
 
 
-def lookup(spec: ColorSpec) -> dict:
+def lookup(spec: ColorSpec, clim: tuple[float, float] | None = None) -> dict:
     """How a coloring with values maps them to colors, as ``add_mesh`` keyword arguments.
 
     Integer classes get one color each, centered on their value; other values run through
-    COLORMAP over their range (lo, hi), or over (lo, lo + 1) if no element has a value.
+    COLORMAP over their range (lo, hi), or over (lo, lo + 1) if no element has a value, or over
+    ``clim`` if it is given (a dynamic range, see ``dynamic_range``; classes keep their colors).
     """
     if spec.n_classes:
-        clim = (spec.lo - 0.5, spec.lo + spec.n_classes - 0.5)
-        return {"cmap": spec.class_colors, "n_colors": spec.n_classes, "clim": clim}
-    return {"cmap": COLORMAP, "clim": (spec.lo, spec.hi if spec.hi > spec.lo else spec.lo + 1.0)}
+        classes = (spec.lo - 0.5, spec.lo + spec.n_classes - 0.5)
+        return {"cmap": spec.class_colors, "n_colors": spec.n_classes, "clim": classes}
+    if clim is None:
+        clim = (spec.lo, spec.hi if spec.hi > spec.lo else spec.lo + 1.0)
+    return {"cmap": COLORMAP, "clim": clim}
 
 
 def lookup_table(cmap, clim: tuple[float, float], n_colors: int = 256) -> pv.LookupTable:
@@ -175,46 +178,149 @@ def point_values(spec: ColorSpec, element: np.ndarray) -> np.ndarray:
     return np.where(spec.undefined, np.nan, spec.values)[element]
 
 
-def color_parts(spec: ColorSpec, geometry: pv.PolyData | None) -> list[Part]:
-    """Split a piece of geometry into a colored part and a gray (not defined) part."""
+def color_parts(
+    spec: ColorSpec,
+    geometry: pv.PolyData | None,
+    shown: np.ndarray | None = None,
+    clim: tuple[float, float] | None = None,
+) -> list[Part]:
+    """Split a piece of geometry into a colored part and a gray (not defined) part.
+
+    ``shown`` (per element of the mesh) keeps the cells of some elements only, e.g. those in a
+    value window (``shown_elements``); ``clim`` is a dynamic color range (see ``lookup``). The solid
+    color shows everything.
+    """
     style = {"smooth_shading": True, "show_scalar_bar": False}
     if geometry is None or geometry.n_cells == 0:
         return []
     if spec.values is None:
         return [Part(geometry, {**style, "color": SOLID_COLOR})]
     element = np.asarray(geometry.cell_data["element_index"])
-    shown = ~spec.undefined[element]
+    kept = np.ones(len(element), dtype=bool) if shown is None else np.asarray(shown)[element]
+    defined = ~spec.undefined[element]
     parts = []
-    if shown.any():
-        part = surface(geometry.extract_cells(np.flatnonzero(shown)))
+    if (kept & defined).any():
+        part = surface(geometry.extract_cells(np.flatnonzero(kept & defined)))
         part_values = spec.values[np.asarray(part.cell_data["element_index"])]
-        parts.append(Part(part, {**style, "scalars": part_values, "preference": "cell", **lookup(spec)}))
-    if not shown.all():
-        rest = surface(geometry.extract_cells(np.flatnonzero(~shown)))
+        parts.append(Part(part, {**style, "scalars": part_values, "preference": "cell", **lookup(spec, clim)}))
+    if (kept & ~defined).any():
+        rest = surface(geometry.extract_cells(np.flatnonzero(kept & ~defined)))
         parts.append(Part(rest, {**style, "color": NOT_DEFINED_COLOR}))
     return parts
 
 
-def color_legend(spec: ColorSpec, cmap: str = COLORMAP) -> dict | None:
-    """Legend for the page: a horizontal color bar (gradient or one block per value) with ticks."""
+def element_values(spec: ColorSpec) -> np.ndarray | None:
+    """A coloring's value per element, NaN where it is not defined; None for the solid color."""
     if spec.values is None:
         return None
-    legend = {"title": spec.title, "gradient": None, "steps": [], "ticks": [], "items": []}
+    return np.where(spec.undefined, np.nan, spec.values)
+
+
+def shown_elements(low: np.ndarray, high: np.ndarray, window: tuple[float, float] | None) -> np.ndarray | None:
+    """Which elements a value window shows: those whose values (from ``low`` to ``high`` per element)
+    reach into it, at least in part. An element without values (NaN) is not shown. None (every
+    element, those without values too) for no window; an end of ±inf leaves that side open."""
+    if window is None:
+        return None
+    lo, hi = window
+    with np.errstate(invalid="ignore"):
+        return (np.asarray(high) >= lo) & (np.asarray(low) <= hi)
+
+
+def dynamic_range(
+    low: np.ndarray,
+    high: np.ndarray,
+    shown: np.ndarray | None = None,
+    window: tuple[float, float] | None = None,
+) -> tuple[float, float] | None:
+    """The color range that spans the values drawn now: from the smallest to the largest value of
+    the shown elements (``low`` and ``high`` per element; all elements for ``shown`` None), within
+    the value window if there is one. None where nothing with a value is drawn, or all of it has
+    one value. For a coloring constant over time; a field takes ``field_dynamic_range``."""
+    if shown is not None:
+        low, high = np.asarray(low)[shown], np.asarray(high)[shown]
+    low, high = np.asarray(low, dtype=float), np.asarray(high, dtype=float)
+    low, high = low[np.isfinite(low)], high[np.isfinite(high)]
+    if low.size == 0 or high.size == 0:
+        return None
+    lo, hi = float(low.min()), float(high.max())
+    if window is not None:
+        lo, hi = max(lo, float(window[0])), min(hi, float(window[1]))
+    return (lo, hi) if hi > lo else None
+
+
+def color_legend(spec: ColorSpec, cmap: str = COLORMAP, clim: tuple[float, float] | None = None) -> dict | None:
+    """Legend for the page: a horizontal color bar (gradient or one block per value) with ticks.
+
+    ``range`` is the coloring's whole range, for the value window's slider: values from ``min``
+    to ``max`` for a gradient; for blocks (``classes``, their labels), the index of the first
+    and the last one, in steps of 1. None if there is nothing to choose from. A gradient can
+    take a dynamic color range (``dynamic``); with one (``clim``) the bar and its ticks span
+    that range instead of the whole one (``zoomed``).
+    """
+    if spec.values is None:
+        return None
+    legend = {
+        "title": spec.title,
+        "gradient": None,
+        "steps": [],
+        "ticks": [],
+        "items": [],
+        "range": None,
+        "classes": [],
+        "dynamic": False,
+        "zoomed": False,
+        "log_from": None,
+    }
     if spec.n_classes:
         n = len(spec.classes)
         legend["steps"] = [{"color": color} for _, color in spec.classes]
-        legend["ticks"] = [
-            {"pos": 100 * (k + 0.5) / n, "label": _fmt(value)} for k, (value, _) in enumerate(spec.classes)
-        ]
+        legend["classes"] = [_fmt(value) for value, _ in spec.classes]
+        legend["ticks"] = [{"pos": 100 * (k + 0.5) / n, "label": label} for k, label in enumerate(legend["classes"])]
+        if n > 1:
+            legend["range"] = {"min": 0, "max": n - 1, "step": 1}
     elif (~spec.undefined).any():
+        lo, hi = (spec.lo, spec.hi) if clim is None else clim
         legend["gradient"] = f"linear-gradient(to right, {', '.join(colormap_colors(11, cmap))})"
         legend["ticks"] = [
-            {"pos": 100 * (value - spec.lo) / (spec.hi - spec.lo), "label": label}
-            for value, label in nice_ticks(spec.lo, spec.hi)
+            {"pos": 100 * (value - lo) / (hi - lo), "label": label} for value, label in nice_ticks(lo, hi)
         ]
+        legend["range"] = {"min": spec.lo, "max": spec.hi, "step": 0}
+        legend["dynamic"] = True
+        legend["zoomed"] = clim is not None and tuple(clim) != (spec.lo, spec.hi)
     if spec.undefined.any():
         legend["items"].append({"color": NOT_DEFINED_COLOR, "label": NOT_DEFINED_LABEL})
     return legend
+
+
+def window_values(legend: dict | None, window) -> tuple[float, float] | None:
+    """The values a window of the legend's slider (see ``color_legend``) spans.
+
+    The window's values for a gradient (from the bar's units, which a log scale takes as
+    ``scaled`` does, back to values), the first and last chosen value for blocks. A slider end
+    at the end of the range leaves that side open (±inf): a field's range leaves out a few
+    extreme values. None where the window spans the whole range (or there is no range, or no
+    window): then every element is shown.
+    """
+    if not legend or not legend.get("range") or window is None:
+        return None
+    try:
+        lo, hi = sorted(float(value) for value in window)
+    except (TypeError, ValueError):
+        return None
+    span = legend["range"]
+    if lo <= span["min"] and hi >= span["max"]:
+        return None
+    if legend["classes"]:
+        last = len(legend["classes"]) - 1
+        first, final = (min(max(round(value), 0), last) for value in (lo, hi))
+        return float(legend["classes"][first]), float(legend["classes"][final])
+    lo = -np.inf if lo <= span["min"] else lo
+    hi = np.inf if hi >= span["max"] else hi
+    log_from = legend.get("log_from")
+    if log_from:
+        lo, hi = (float(np.sign(v) * log_from * (10.0 ** abs(v) - 1.0)) if np.isfinite(v) else v for v in (lo, hi))
+    return lo, hi
 
 
 @dataclass
@@ -348,9 +454,54 @@ def field_style(field: EndField, step: int | None = None) -> dict:
     }
 
 
-def field_lookup(field: EndField, step: int | None = None) -> pv.LookupTable:
-    """The lookup table of a field: its colormap over its range, gray for NaN (as field_style)."""
-    return lookup_table(field.cmap, _drawn_range(field, step))
+def field_lookup(field: EndField, step: int | None = None, clim: tuple[float, float] | None = None) -> pv.LookupTable:
+    """The lookup table of a field: its colormap over its range, gray for NaN (as field_style).
+
+    The range is ``clim`` (values) if it is given, else that of time step ``step``, or of all steps.
+    """
+    drawn = _drawn_range(field, step) if clim is None else tuple(float(v) for v in scaled(field, clim))
+    return lookup_table(field.cmap, drawn)
+
+
+def field_values(field: EndField, step: int, units: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The smallest and the largest value that each element draws of a field at one time step.
+
+    An airway draws the values from its first end to its last; a terminal unit (``units``: which
+    elements are) only the value at its first end, as ``element_positions(..., at_start=True)``
+    places it. NaN where an element draws no value.
+    """
+    start = field.start[step]
+    end = np.where(units, start, field.end[step])
+    with np.errstate(invalid="ignore"):
+        return np.fmin(start, end), np.fmax(start, end)
+
+
+def field_dynamic_range(
+    field: EndField, step: int, units: np.ndarray, shown: np.ndarray, window: tuple[float, float]
+) -> tuple[float, float] | None:
+    """The color range of a field's values drawn now, by the elements a value window shows.
+
+    As ``field_range`` takes it for a step (the drawn values between RANGE_QUANTILES; a spread
+    from zero up; values of both signs centered on zero), over the shown elements only, and cut
+    to the window (``shown``: per element; ``window``: values, ±inf for an open side). None where
+    the shown elements draw no value, or one only.
+    """
+    start = field.start[step][shown]
+    values = np.concatenate([start, np.where(units[shown], start, field.end[step][shown])])
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        return None
+    low, high = RANGE_QUANTILES
+    wlo, whi = (float(v) for v in window)
+    if field.cmap == DIVERGING_COLORMAP:
+        top = min(float(np.quantile(np.abs(values), high)), max(abs(wlo), abs(whi)))  # an open side: inf
+        lo, hi = -top, top
+    else:
+        lo, hi = (float(v) for v in np.quantile(values, [low, high]))
+        if field.cmap == UNCERTAINTY_COLORMAP:
+            lo = 0.0
+        lo, hi = max(lo, wlo), min(hi, whi)
+    return (lo, hi) if hi > lo else None
 
 
 def log_ticks(log_from: float, lo: float, hi: float, per_side: int = 3) -> list[dict]:
@@ -377,13 +528,16 @@ def log_ticks(log_from: float, lo: float, hi: float, per_side: int = 3) -> list[
     return [{"pos": 100 * (at(v) - a) / (b - a), "label": _fmt(v)} for v in values]
 
 
-def field_legend(field: EndField, step: int | None = None) -> dict | None:
-    """Legend of a field: a gradient over its range, that of ``step`` or of all steps (None).
+def field_legend(field: EndField, step: int | None = None, clim: tuple[float, float] | None = None) -> dict | None:
+    """Legend of a field: a gradient over its range, ``clim`` or that of ``step`` or of all steps (None).
 
     With ticks, and gray for no values; on a log scale ticks at powers of ten and a ``note`` on
     the scale. ``over_time`` marks the legend of a field, whose range can follow the time step.
+    The value window's slider (``range``, see ``color_legend``) spans the range of all steps, in
+    the bar's units: on a log scale those of ``scaled`` (``log_from``). The bar is ``zoomed``
+    where its range is another.
     """
-    lo, hi = field_range(field, step)
+    lo, hi = field_range(field, step) if clim is None else clim
     undefined = np.isnan(field.start).all(axis=0) & np.isnan(field.end).all(axis=0)
     legend = color_legend(ColorSpec(field.title, np.zeros(len(undefined)), undefined, lo, hi), field.cmap)
     if field.log_from is not None:
@@ -391,6 +545,12 @@ def field_legend(field: EndField, step: int | None = None) -> dict | None:
             legend["ticks"] = log_ticks(field.log_from, lo, hi)
         unit = f" {field.unit}" if field.unit else ""
         legend["note"] = f"Logarithmic scale, linear within ±{_fmt(field.log_from)}{unit}."
+    if legend["range"] is not None:
+        whole = field_range(field)
+        first, last = (float(v) for v in scaled(field, whole))
+        legend["range"] = {"min": first, "max": last, "step": 0}
+        legend["log_from"] = field.log_from
+        legend["zoomed"] = (float(lo), float(hi)) != whole
     legend["over_time"] = True
     return legend
 
