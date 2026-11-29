@@ -52,8 +52,9 @@ Modules: ``geometry`` (tubes, spheres, nodes), ``overview`` (the overview of a l
 ``lung_shape`` (the lung with its lobes, from masks or illustrative), ``coloring`` ("Color by"
 choices, legends, quantities over time), ``picking`` (what a click hits: the drawn cells, or on
 an overview what is drawn within a few pixels), ``rendering`` (server images only in server
-rendering), ``updates`` (an update sends only what changed), ``scene``, ``legend``, ``run_chart``
-and ``demo``.
+rendering), ``updates`` (an update sends only what changed), ``update_order`` (the browser
+applies the scene's updates one at a time, in order; with its script in ``serve/``), ``scene``,
+``legend``, ``run_chart`` and ``demo``.
 """
 
 from lungscope.views.demo import add_demo_view
