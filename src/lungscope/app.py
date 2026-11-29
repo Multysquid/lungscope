@@ -326,15 +326,19 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
         """Show what the mode shows: the input picked, or the coloring of the output mode.
 
         A new coloring opens the value window to its whole range; another sample of the same input
-        keeps it. The legend's switch shows the dynamic range of the mode.
+        keeps it, also a window that the slider sent just now and that waits to be drawn. The
+        legend's switch shows the dynamic range of the mode.
         """
+        before = scene.coloring
         if in_input_mode():
             sampled = inputs[state.input_by]
             state.legend = scene.show_input(sampled.name, picked(sampled))
         elif state.color_by in scene.options:
             state.legend = scene.show(state.color_by)
-        if not scene.is_window(state.value_window):
+        if scene.coloring != before or scene.coloring[0] == "color_by":  # show() opens the window
             state.value_window = _whole_range(state.legend)
+        elif not scene.is_window(state.value_window):
+            state.legend = scene.set_window(state.value_window) or state.legend
         state.dynamic_range = scene.dynamic
         scene.update_view()
         update_popup()

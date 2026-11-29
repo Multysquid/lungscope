@@ -476,9 +476,12 @@ class LungScene:
         return self._sample if self._over == "samples" else self._step
 
     @property
-    def _coloring(self) -> tuple:
-        """What is shown, as far as the lookup table goes: a "Color by" choice, or an input's
-        samples, mean or spread (its samples share one table)."""
+    def coloring(self) -> tuple:
+        """Which coloring is shown: a "Color by" choice, or an input's samples, mean or spread.
+
+        The samples of an input are one coloring, as the time steps of a quantity are: they share
+        the lookup table and the value window.
+        """
         if self._over == "samples":
             return ("input", self.input_by, self.input_pick if self.input_pick in (MEAN, STD) else "samples")
         return ("color_by", self.color_by)
@@ -537,7 +540,7 @@ class LungScene:
             for actor, *_ in self._painted:
                 changed |= self._cells[actor].keep(shown)
             self._set_visibility()
-            table = (self._coloring, clim)
+            table = (self.coloring, clim)
             if table != self._table:
                 self._table = table
                 self._map_values(clim)

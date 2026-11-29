@@ -1,6 +1,8 @@
 """The input mode: the inputs that differ between the samples, drawn sample by sample, the bottom
 panel that picks a sample, and the popup of one element's input in every sample."""
 
+import asyncio
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -274,6 +276,14 @@ def test_the_input_mode_shows_the_inputs_and_gives_the_output_mode_back():
     assert scene._shown.tolist() == [False, False, False, False, True]  # 6500 Pa; 6000 Pa is outside
     send(state, input_pick=0)  # another sample keeps the window
     assert state.value_window == window and scene._shown.tolist() == [False, False, False, False, True]
+
+    async def pick_right_after_a_window():
+        send(state, value_window=[6400.0, window[1]])  # sent, not drawn yet: the slider's windows wait a moment
+        send(state, input_pick=1)  # the sample picked at once draws the window that waits
+
+    asyncio.run(pick_right_after_a_window())
+    assert state.value_window == [6400.0, window[1]]
+    assert scene._shown.tolist() == [False, False, False, False, True]  # sample 1: 6500 Pa, not 6000 Pa
     send(state, input_pick=STD)  # the spread is a new coloring: the window opens
     assert state.legend["title"] == "elasticity_e standard deviation [Pa], 2 samples"
     assert state.value_window == [state.legend["range"]["min"], state.legend["range"]["max"]]
