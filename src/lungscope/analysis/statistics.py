@@ -18,6 +18,35 @@ class Spread(NamedTuple):
     highest: np.ndarray  # which run has the highest value
 
 
+class FieldSummary(NamedTuple):
+    """Statistics of fields over their elements, one value per field; NaN for a field without values."""
+
+    lo: np.ndarray  # lowest value
+    hi: np.ndarray  # highest value
+    mean: np.ndarray
+    std: np.ndarray  # standard deviation of the field's values (ddof = 0)
+
+
+def field_summary(fields) -> FieldSummary:
+    """Lowest, highest and mean value of each field (row) over its elements, and their spread.
+
+    ``fields`` is (field, element), e.g. one row per sample, or a single field (element,). NaN
+    values, elements for which a field is not defined, are left out. The standard deviation is that
+    of the field's own values over its elements (ddof = 0): how much the field varies across the
+    tree, not an estimate from a few samples, as "pressure (std)" is.
+    """
+    fields = np.atleast_2d(np.asarray(fields, dtype=float))
+    fields = np.where(np.isfinite(fields), fields, np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # a field without values
+        return FieldSummary(
+            np.nanmin(fields, axis=1),
+            np.nanmax(fields, axis=1),
+            np.nanmean(fields, axis=1),
+            np.nanstd(fields, axis=1),
+        )
+
+
 def ensemble_mean(values: xr.DataArray) -> xr.DataArray:
     """Mean over the realizations (samples); NaN stays NaN where a value is not defined."""
     return values.mean("realization")

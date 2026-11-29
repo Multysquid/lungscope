@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 SPHERE_SCALE = 1.3  # joint sphere radius relative to the thickest cylinder at a point
 TUBE_SIDES = 24  # sides of the cylinders
 VOLUME_ARRAYS = ("v0", "v_0")  # reference volume of the terminal units: 4C input, 4C result
-GEOMETRY_ARRAYS = ("block_id", "radius", "v0")  # input arrays that decide what gets drawn
+SHAPE_ARRAYS = ("radius", "v0")  # input arrays that shape what gets drawn: drawn by their mean where they vary
 LINE_CELLS = {pv.CellType.LINE, pv.CellType.POLY_LINE}
 CELL_KINDS = ("Verts", "Lines", "Polys", "Strips")  # the cells of a PolyData, in VTK's order
 
@@ -33,12 +33,13 @@ def entity_mesh(study: "xr.Dataset") -> pv.UnstructuredGrid:
     """One line cell per entity of a study (see ``data.load_study``), in entity order.
 
     Cells carry ``entity_id`` and the per-entity arrays that are the same in every sample
-    (block_id, generation, radius, v0, ...), like the input mesh of a single run. A study whose
-    drawn geometry (block_id, radius, v0) differs between samples is refused.
+    (block_id, generation, radius, v0, ...), like the input mesh of a single run. Where the shape
+    of the tree differs between the samples (``radius``, ``v0``), each element gets its mean over
+    them, so that the tree is drawn once for all samples. A study whose element types
+    (``block_id``) differ between samples is refused.
     """
-    varying = [name for name in GEOMETRY_ARRAYS if name in study.data_vars]
-    if varying:
-        raise ValueError(f"{', '.join(varying)} differ between samples: such a study cannot be drawn yet")
+    if "block_id" in study.data_vars:
+        raise ValueError("block_id differs between samples: such a study cannot be drawn")
     ends = np.asarray(study["endpoints"].values, dtype=float)
     points, inverse = np.unique(ends.reshape(-1, 3), axis=0, return_inverse=True)
     cells = np.column_stack([np.full(len(ends), 2), inverse.reshape(-1, 2)]).ravel()
@@ -48,6 +49,9 @@ def entity_mesh(study: "xr.Dataset") -> pv.UnstructuredGrid:
     for name, coord in study.coords.items():
         if name != "entity" and coord.dims == ("entity",) and coord.dtype.kind in "biuf":
             mesh.cell_data[name] = np.asarray(coord.values)
+    for name in SHAPE_ARRAYS:
+        if name in study.data_vars and study[name].dims == ("realization", "entity"):
+            mesh.cell_data[name] = np.asarray(study[name].mean("realization").values, dtype=float)
     return mesh
 
 
