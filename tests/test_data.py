@@ -28,23 +28,54 @@ def line_cells(arrays: dict[str, np.ndarray]) -> pv.UnstructuredGrid:
 
 def write_study(folder: Path, inputs: dict[str, np.ndarray], steps: list[dict[str, np.ndarray]]) -> Path:
     """A one-sample study as run_uq.py writes it: study.json, the input mesh and a 4C result series."""
-    sample = folder / "0"
-    (sample / "result-vtk-files").mkdir(parents=True)
-    line_cells(inputs).save(sample / "lung.vtu")
-    entries = []
-    for k, arrays in enumerate(steps):
-        file = f"result-vtk-files/reduced_lung-{k:05d}.vtu"
-        line_cells(arrays).save(sample / file)
-        entries.append(f'<DataSet timestep="{0.1 * (k + 1)}" group="" part="0" file="{file}"/>')
-    (sample / "result-reduced_lung.pvd").write_text(
-        '<?xml version="1.0"?>\n<VTKFile type="Collection" version="0.1">\n<Collection>\n'
-        + "\n".join(entries)
-        + "\n</Collection>\n</VTKFile>\n"
-    )
-    record = {"sample_id": 0, "status": "complete", "parameters": {"xi_000": 0.5}}
-    record |= {"input_vtu": "0/lung.vtu", "result_pvd": "0/result-reduced_lung.pvd"}
-    (folder / "study.json").write_text(json.dumps({"samples": [record]}))
+    return write_samples(folder, [(inputs, steps)])
+
+
+def write_samples(folder: Path, samples: list[tuple[dict[str, np.ndarray], list[dict[str, np.ndarray]]]]) -> Path:
+    """A study as run_uq.py writes it: study.json, and for each sample (its input arrays, its result
+    steps) the input mesh and a 4C result series in the folder named by its sample id."""
+    records = []
+    for sample_id, (inputs, steps) in enumerate(samples):
+        sample = folder / str(sample_id)
+        (sample / "result-vtk-files").mkdir(parents=True)
+        line_cells(inputs).save(sample / "lung.vtu")
+        entries = []
+        for k, arrays in enumerate(steps):
+            file = f"result-vtk-files/reduced_lung-{k:05d}.vtu"
+            line_cells(arrays).save(sample / file)
+            entries.append(f'<DataSet timestep="{0.1 * (k + 1)}" group="" part="0" file="{file}"/>')
+        (sample / "result-reduced_lung.pvd").write_text(
+            '<?xml version="1.0"?>\n<VTKFile type="Collection" version="0.1">\n<Collection>\n'
+            + "\n".join(entries)
+            + "\n</Collection>\n</VTKFile>\n"
+        )
+        record = {"sample_id": sample_id, "status": "complete", "parameters": {"xi_000": 0.5 + sample_id}}
+        record |= {"input_vtu": f"{sample_id}/lung.vtu", "result_pvd": f"{sample_id}/result-reduced_lung.pvd"}
+        records.append(record)
+    (folder / "study.json").write_text(json.dumps({"samples": records}))
     return folder / "study.json"
+
+
+def test_the_sample_files_decide_which_inputs_differ_between_samples(tmp_path):
+    radius = np.array([1.0, 0.0, 0.0])  # the trachea; placeholder 0 on the two terminal units
+    nudged = radius.copy()
+    nudged[0] = np.nextafter(1.0, 2.0)  # one ulp apart: the files differ
+    v0 = np.array([0.0, 1.0, 2.0])
+    opening = np.array([np.nan, 5.0, 6.0])  # NaN on the same element in every sample
+    closing = [np.array([np.nan, 1.0, 2.0]), np.array([0.5, 1.0, 2.0])]  # NaN in one sample only
+    steps = [{"p_1": np.array([3.0, 2.0, 2.0]) + k} for k in range(2)]
+    samples = [
+        ({"block_id": np.array([1, 2, 2]), "radius": r, "v0": v0, "p_opening_min": opening, "p_closing_min": c}, steps)
+        for r, c in zip([radius, nudged], closing, strict=True)
+    ]
+    study = load_study(write_samples(tmp_path, samples))
+    assert study.sizes["realization"] == 2
+    assert study["radius"].dims == ("realization", "entity")  # changing between samples
+    np.testing.assert_array_equal(study["radius"].values[:, 0], [1.0, np.nextafter(1.0, 2.0)])
+    assert study["v0"].dims == ("entity",)  # the same in every sample: constant
+    assert study["block_id"].dims == ("entity",)
+    assert study["p_opening_min"].dims == ("entity",)  # NaN where every sample has NaN is the same
+    assert study["p_closing_min"].dims == ("realization", "entity")
 
 
 def test_an_input_array_that_4c_writes_as_well_is_taken_from_the_results(tmp_path):
