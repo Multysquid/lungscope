@@ -58,9 +58,10 @@ from lungscope.views.overview import (
 from lungscope.views.picking import (
     ElementPicker,
     TreePicker,
-    camera_ray,
+    ViewPoint,
     click_ray,
-    pixel_sizes,
+    pointer_view,
+    remote_view,
 )
 from lungscope.views.rendering import images_only_in_server_rendering
 
@@ -68,8 +69,10 @@ BACKGROUND = "#fcfcfb"
 DEFAULT_COLOR_BY = "generation"
 CONSTANT, CHANGING, UNCERTAIN = "Constant over time", "Changing over time", "Uncertain and changing over time"
 DRAG = 5  # pixels: a pointer that moved further between press and release rotated the view
-POINTER_IN_VIEW = (  # where a pointer event is in the view: CSS pixels from its top left, and the view's size
-    "(box => [$event.clientX - box.left, $event.clientY - box.top, box.width, box.height])"
+POINTER_IN_VIEW = (  # where a pointer event is in the view: CSS pixels from its top left, the view's size, and
+    # the device pixels per CSS pixel (the event's view is the window)
+    "(box => [$event.clientX - box.left, $event.clientY - box.top, box.width, box.height, "
+    "($event.view && $event.view.devicePixelRatio) || 1])"
     "($event.currentTarget.getBoundingClientRect())"
 )
 OVERVIEW_PARTS = (  # the parts of an overview: group (for the visibility switches), name, add_mesh style
@@ -227,27 +230,24 @@ class LungScene:
     def element_at(self, event, at=None) -> int | None:
         """The element a click of the scene view hits; None if it hits none.
 
-        ``event`` is the view's click event and ``at`` where the pointer was: [x, y, width, height],
-        in CSS pixels from the view's top left, and the view's size (see ``add_scene_view``). Only
-        the visible parts can be hit, and the lung surface never hides an element. Without
+        ``event`` is the view's click event, None where the browser drew nothing, and ``at`` where
+        the pointer was: [x, y, width, height, ratio], in CSS pixels from the view's top left, the
+        view's size, and the page's devicePixelRatio (see ``add_scene_view``; without ratio 1).
+        Only the visible parts can be hit, and the lung surface never hides an element. Without
         quantities to plot there is nothing to pick.
 
         A tree drawn whole is hit where the event's line of sight meets its drawn cells. The
         overview of a large tree is picked in pixels of the view (``TreePicker``), so that its thin
-        lines and dots can be hit too: along the event's line of sight when the browser drew
-        something under the pointer, or in server rendering; along the line of sight through
-        ``at`` from the server's camera, which follows the browser's, when it drew nothing there
-        (event None).
+        lines and dots can be hit too: at the centre of the device pixel under the pointer
+        (``pointer_view``), along the line of sight from the server's camera, which follows the
+        browser's; in server rendering at the pixel of the server's image that the event names.
         """
         if self.picker is None:
             return None
         parts = ["airways", "units"] if self.units_visible else ["airways"]
         if self.overview is not None:
-            sight = self._line_of_sight(event, at)
-            if sight is None:
-                return None
-            near, far, pixel = sight
-            return self.picker.pick(near, far, parts, pixel)
+            view = self._click_view(event, at)
+            return None if view is None else self.picker.pick(view, parts)
         if not isinstance(event, dict):
             return None
         ray = click_ray(event, self.plotter)
@@ -259,20 +259,27 @@ class LungScene:
         """Send the changed scene to the browser; the server renders an image only in server rendering."""
         get_viewer(self.plotter).update()
 
-    def _line_of_sight(self, event, at) -> tuple | None:
-        """A click's line of sight through the overview (near and far end) and the size of a pixel
-        at either end (``pixel_sizes``); None if the click tells neither."""
-        view = _view_point(at)
+    def _click_view(self, event, at) -> ViewPoint | None:
+        """Where a click on the overview was, as TreePicker takes it; None if the click tells nothing.
+
+        The browser's event has a line of sight through the pointer itself, not through the centre
+        of the pixel it is on, so ``at`` decides; a browser event without ``at`` is picked where its
+        line of sight appears in the server's render window.
+        """
+        point = _view_point(at)
         # The server renders no image in local rendering, and its camera follows the browser's
         # without its clipping range: fit that around what is drawn, as the browser does.
         self.plotter.renderer.ResetCameraClippingRange()
+        camera = self.plotter.camera
+        if isinstance(event, dict) and event.get("mode") == "remote":
+            return remote_view(event, self.plotter, None if point is None else point[2])
+        if point is not None:
+            return pointer_view(camera, *point)
         ray = click_ray(event, self.plotter) if isinstance(event, dict) else None
-        if ray is None and view is not None:
-            ray = camera_ray(self.plotter.camera, *view)
         if ray is None:
             return None
-        height = view[3] if view is not None else self.plotter.render_window.GetSize()[1]
-        return (*ray, pixel_sizes(self.plotter.camera, *ray, height))
+        view = ViewPoint.of(camera, 0.0, 0.0, *self.plotter.render_window.GetSize())
+        return view.moved(*view.to_screen(ray[1])[0][0])
 
     def _add(self, group: str, actor) -> None:
         if group == "units":
@@ -366,12 +373,12 @@ def add_scene_view(scene: LungScene, click) -> None:
 
     ``click`` is called with (event, moved, at) for every click: the view's event, whether the
     pointer moved more than DRAG pixels between press and release, and where it was released:
-    [x, y, width, height], in CSS pixels from the view's top left, and the view's size (the
-    event and ``at`` are for ``LungScene.element_at``). A drag that rotates the view ends with a
-    click too, so the pointer's way is noted in the capture phase, before the view handles the
-    events. The page's state needs ``pick_modes`` (["click"] to report clicks), ``pick_from``,
-    ``pick_moved`` and ``pick_at``. The server renders images of the view only while the view's
-    menu switches it to server rendering (see ``rendering``).
+    [x, y, width, height, ratio], in CSS pixels from the view's top left, the view's size, and the
+    page's devicePixelRatio (the event and ``at`` are for ``LungScene.element_at``). A drag that
+    rotates the view ends with a click too, so the pointer's way is noted in the capture phase,
+    before the view handles the events. The page's state needs ``pick_modes`` (["click"] to report
+    clicks), ``pick_from``, ``pick_moved`` and ``pick_at``. The server renders images of the view
+    only while the view's menu switches it to server rendering (see ``rendering``).
     """
     with html.Div(
         style="width: 100%; height: 100%",
@@ -399,13 +406,19 @@ def add_scene_view(scene: LungScene, click) -> None:
         images_only_in_server_rendering(scene.plotter, container.server)
 
 
-def _view_point(at) -> tuple[float, float, float, float] | None:
-    """A point of the view as add_scene_view reports it, [x, y, width, height]; None if it is not one."""
+def _view_point(at) -> tuple[float, float, float, float, float] | None:
+    """A point of the view as add_scene_view reports it, [x, y, width, height, ratio] (ratio 1 if it
+    is missing); None if it is not one."""
     try:
-        x, y, width, height = (float(value) for value in at)
+        values = [float(value) for value in at]
     except (TypeError, ValueError):
         return None
-    return (x, y, width, height) if width > 0 and height > 0 and np.isfinite([x, y]).all() else None
+    if len(values) == 4:
+        values.append(1.0)
+    if len(values) != 5 or not np.isfinite(values).all():
+        return None
+    x, y, width, height, ratio = values
+    return (x, y, width, height, ratio) if width > 0 and height > 0 and ratio > 0 else None
 
 
 def _field(quantity: TimeQuantity, units: np.ndarray) -> EndField:

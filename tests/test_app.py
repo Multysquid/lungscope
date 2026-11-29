@@ -18,10 +18,11 @@ from lungscope.analysis import time_quantities
 from lungscope.app import build_starter, build_viewer, main
 from lungscope.views import LungScene, entity_mesh, figure_at, run_chart
 from lungscope.views.coloring import FIELD_ARRAY, end_field_values
+from lungscope.views.picking import ViewPoint
 
 THROUGH_AIRWAY_1 = {"mode": "local", "ray": [[2.5, -50, -12.5], [2.5, 50, -12.5]]}  # (0,0,-10)-(5,0,-15)
 THROUGH_UNIT_3 = {"mode": "local", "ray": [[6.5, -50, -16.5], [6.5, 50, -16.5]]}  # (5,0,-15)-(7,0,-17)
-THROUGH_TRACHEA = {"mode": "local", "ray": [[-50, 0, -5], [50, 0, -5]]}  # binary_tree: (0,0,0)-(0,0,-10), radius 1
+VIEW = (800.0, 600.0)  # CSS pixels: the 3D view of the page in these tests
 
 
 def tiny_study() -> xr.Dataset:
@@ -113,6 +114,17 @@ def click(server, event, moved=False, at=None):
     server.state.flush()
 
 
+def pointing_at(scene, point) -> tuple[dict, list]:
+    """A click of the browser's view (VIEW large) with the pointer over a point of the scene: the event
+    with its line of sight from the scene's camera, as where the browser drew something, and where the
+    pointer was."""
+    scene.plotter.renderer.ResetCameraClippingRange()
+    view = ViewPoint.of(scene.plotter.camera, 0.0, 0.0, *VIEW)
+    x, y = view.to_screen(point)[0][0]
+    near, far = view.moved(x, y).sight()
+    return {"mode": "local", "ray": [near.tolist(), far.tolist()]}, [x, y, *VIEW, 1]
+
+
 def drawn(scene) -> list[np.ndarray]:
     """The field values each colored part draws (its mapper's input, which the browser gets)."""
     values = []
@@ -142,6 +154,7 @@ def test_viewer_page():
     view_id = re.search(r'viewId="([^"]+)"', page).group(1)
     assert view_id in state  # its state lives on this page's server, not on trame's default one
     assert "pick_at = (box =>" in page and "[$event, pick_moved, pick_at]" in page  # where a click was
+    assert "$event.view.devicePixelRatio" in page  # in device pixels, which the browser view draws in
     assert state.pick_at is None
     assert "legend.note" in page and "note" not in state.legend  # only an overview's legend has a note
 
@@ -226,8 +239,10 @@ def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
     send(state, color_by="radius")
     assert state.legend["title"] == "radius"
     assert all(a is b for a, b in zip(scene.plotter.renderer.actors.values(), actors, strict=True))
-    click(server, THROUGH_TRACHEA)
+    event, at = pointing_at(scene, [0.0, 0.0, -5.0])  # binary_tree's trachea: (0,0,0)-(0,0,-10), radius 1
+    click(server, event, at=at)
     assert state.pick["title"] == "Airway 0 · generation 0"
+    assert scene.element_at(event) == 0  # without where the pointer was: where the event's line of sight runs
     send(state, show_units=False)
     assert not any(actor.GetVisibility() for actor in scene._actors["units"])
 
@@ -249,10 +264,21 @@ def test_a_click_beside_everything_drawn_picks_the_dot_under_the_pointer():
     camera.SetPosition(*(tip + 10 * out))
     camera.SetFocalPoint(*tip)
     camera.SetViewUp(*np.cross(out, np.eye(3)[np.argmin(np.abs(out))]))
-    middle = [400.0, 300.0, 800.0, 600.0]  # the middle of a view of 800 x 600 pixels
+    middle = [400.0, 300.0, *VIEW]  # the middle of the view
     click(server, None, at=middle)
     assert state.pick["title"] == "Terminal unit 2047"
     send(state, pick=None, pick_element=None)
+    # 0.75 CSS px right of and below the dot, the pointer is on a pixel the dot covers; on a screen of 2
+    # device pixels per CSS pixel the dot is half as wide and leaves that pixel to the airway behind it.
+    # Where the browser drew something, its event's line of sight runs through the pointer itself, not
+    # through the centre of the pixel it is on: where the pointer was decides.
+    beside = [400.75, 300.75, *VIEW]
+    near, far = ViewPoint.of(camera, *beside).sight()
+    for event in (None, {"mode": "local", "ray": [near.tolist(), far.tolist()]}):
+        for ratio, title in ((1, "Terminal unit 2047"), (2, "Airway 1023 · generation 10")):
+            click(server, event, at=[*beside, ratio])
+            assert state.pick["title"] == title
+            send(state, pick=None, pick_element=None)
     send(state, show_units=False)
     click(server, None, at=middle)  # the hidden dot cannot be picked: the airway behind it, which it hangs on
     assert state.pick["title"] == "Airway 1023 · generation 10"

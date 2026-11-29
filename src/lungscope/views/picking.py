@@ -6,14 +6,17 @@ terminal units as dots of two pixels, too thin to be hit by a line of sight. ``T
 therefore counts how far the shapes are from the line of sight in pixels of the view: it takes the
 front-most element drawn under the pointer, else the nearest one within PICK_PIXELS.
 
-The browser view (local rendering) reports the line of sight through the clicked pixel when it
-drew something there; for the server-rendered view it is computed here from the server's camera
-(``click_ray``), and so it is for a click on nothing, from where the pointer was in the view
-(``camera_ray``). Only the geometry handed to a picker can be hit, so the lung surface drawn around
-the tree never hides an element.
+The browser draws the view in device pixels, devicePixelRatio of them per CSS pixel, and the
+pointer is on one of them; GL draws a line or a dot where it covers a pixel's centre. A click on
+the overview is therefore picked at the centre of the device pixel under the pointer, along the
+line of sight from the server's camera, which follows the browser's (``pointer_view``); in server
+rendering, at the centre of the pixel of the server's image under it (``remote_view``). Only the
+geometry handed to a picker can be hit, so the lung surface drawn around the tree never hides an
+element.
 """
 
 from collections.abc import Iterable
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pyvista as pv
@@ -24,7 +27,102 @@ from lungscope.views.geometry import SPHERE_SCALE
 from lungscope.views.overview import LINE_WIDTH, POINT_SIZE, Overview
 
 TOLERANCE = 1e-6  # for the line-cell intersection tests
-PICK_PIXELS = 4  # pixels: with nothing drawn under the pointer, the nearest element this near is picked
+PICK_PIXELS = 4  # CSS pixels: with nothing drawn under the pointer, the nearest element this near is picked
+EDGE = 1e-6  # pixels: a position this little before a pixel's edge is on that pixel (CSS pixels x ratio round off)
+
+
+@dataclass(frozen=True)
+class ViewPoint:
+    """A point of a view, and how the view sees the world: where ``TreePicker`` looks.
+
+    The view is ``width`` x ``height`` pixels large, those it is drawn in, and ``x``, ``y`` is the
+    point, in these pixels from the view's top left. ``matrix`` takes world coordinates to the
+    view's clip coordinates: the camera's composite projection over the view's aspect, depth 0 on
+    the near clipping plane and 1 on the far one. ``scale`` is the view's pixels per CSS pixel.
+    """
+
+    matrix: np.ndarray
+    width: float
+    height: float
+    x: float
+    y: float
+    scale: float = 1.0
+
+    @classmethod
+    def of(cls, camera, x: float, y: float, width: float, height: float, scale: float = 1.0) -> "ViewPoint":
+        """The point (x, y) of a view of ``width`` x ``height`` pixels that ``camera`` looks through."""
+        matrix = camera.GetCompositeProjectionTransformMatrix(width / height, 0.0, 1.0)
+        values = np.array([[matrix.GetElement(i, j) for j in range(4)] for i in range(4)])
+        return cls(values, float(width), float(height), float(x), float(y), float(scale))
+
+    def moved(self, x: float, y: float) -> "ViewPoint":
+        """Another point of the same view."""
+        return replace(self, x=float(x), y=float(y))
+
+    def sight(self) -> tuple[np.ndarray, np.ndarray]:
+        """The line of sight through the point: its ends on the near and on the far clipping plane.
+
+        They are those of ``display_ray`` on a render window of the view's size; the server's
+        render window, whatever its size, plays no part.
+        """
+        view_x, view_y = 2.0 * self.x / self.width - 1.0, 1.0 - 2.0 * self.y / self.height
+        ends = np.linalg.solve(self.matrix, [[view_x, view_x], [view_y, view_y], [0.0, 1.0], [1.0, 1.0]])
+        near, far = (ends[:3] / ends[3]).T
+        return near, far
+
+    def pixel_sizes(self) -> tuple[float, float]:
+        """The size of a pixel in world units at the near and at the far end of the line of sight.
+
+        In a perspective view a pixel grows with the depth from the camera, in parallel projection
+        it is the same everywhere.
+        """
+        here, beside = self.sight(), self.moved(self.x + 1.0, self.y).sight()
+        return float(np.linalg.norm(beside[0] - here[0])), float(np.linalg.norm(beside[1] - here[1]))
+
+    def to_screen(self, points) -> tuple[np.ndarray, np.ndarray]:
+        """Where points appear in the view, in its pixels from the top left, and their clip w (positive
+        in front of the camera)."""
+        points = np.atleast_2d(np.asarray(points, dtype=float))
+        clip = np.c_[points, np.ones(len(points))] @ self.matrix.T
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x, y = clip[:, 0] / clip[:, 3], clip[:, 1] / clip[:, 3]
+        return np.column_stack([(x + 1.0) / 2.0 * self.width, (1.0 - y) / 2.0 * self.height]), clip[:, 3]
+
+
+def pointer_view(camera, x: float, y: float, width: float, height: float, ratio: float = 1.0) -> ViewPoint:
+    """Where a pointer was in the browser's view: at the centre of the device pixel it was on.
+
+    ``x``, ``y`` count CSS pixels from the view's top left, which is ``width`` x ``height`` CSS
+    pixels large, as the page reports where a pointer is (see ``add_scene_view``), and ``ratio`` is
+    the page's devicePixelRatio. The browser view draws into a canvas of floor(size x ratio) device
+    pixels, as trame-vtk sizes it, and a pointer is on the device pixel it points into: a mouse at
+    whole pixels is at that pixel's top left corner. ``camera`` is the view's camera.
+    """
+    columns, rows = (float(np.floor(max(size * ratio, 10.0))) for size in (width, height))
+    return ViewPoint.of(
+        camera, _centre(x * columns / width), _centre(y * rows / height), columns, rows, columns / width
+    )
+
+
+def remote_view(event: dict, plotter: pv.Plotter, width: float | None = None) -> ViewPoint | None:
+    """Where a click of the server-rendered view was: at the centre of the pixel of the server's image.
+
+    The view sends the pixel, counted from the bottom left in a canvas of ``size``, for the server's
+    render window; ``width`` is the view's width in CSS pixels, if known. None if the event has no
+    position.
+    """
+    position, size = event.get("position") or {}, event.get("size") or (0, 0)
+    if "x" not in position or "y" not in position:
+        return None
+    columns, rows = plotter.render_window.GetSize()
+    x = position["x"] * (columns / size[0] if size[0] else 1.0)
+    y = rows - position["y"] * (rows / size[1] if size[1] else 1.0)  # from the top
+    return ViewPoint.of(plotter.camera, _centre(x), _centre(y), columns, rows, columns / width if width else 1.0)
+
+
+def _centre(position: float) -> float:
+    """The centre of the pixel a position lies in (pixels from the view's edge)."""
+    return float(np.floor(position + EDGE)) + 0.5
 
 
 class ElementPicker:
@@ -93,24 +191,21 @@ class TreePicker:
             dots=(dots.mesh.points, dots.element) if dots else None,
         )
 
-    def pick(
-        self, near, far, parts: Iterable[str] | None = None, pixel=(0.0, 0.0), reach: float = PICK_PIXELS
-    ) -> int | None:
-        """The element under the line of sight from ``near`` to ``far`` (world coordinates).
+    def pick(self, view: ViewPoint, parts: Iterable[str] | None = None, reach: float = PICK_PIXELS) -> int | None:
+        """The element drawn under the point ``view`` of a view; None if there is none.
 
-        ``pixel`` is the size of a pixel of the view in world units at ``near`` and at ``far``
-        (``pixel_sizes``); a shape's distance from the line of sight counts in pixels at the
+        The line of sight runs through the point, between the near and the far clipping plane
+        (``ViewPoint.sight``). A shape's distance from it counts in pixels of the view at the
         shape's own depth, and a shape that the line passes through is 0 pixels away. The
-        front-most element drawn under the pointer is taken: a tube or joint sphere that the line
+        front-most element drawn under the point is taken: a tube or joint sphere that the line
         passes through, a line within half its width (LINE_WIDTH), a dot within half its size
-        (POINT_SIZE). If there is none, the nearest element within ``reach`` pixels is taken (the
-        front-most of equally near ones), else None. Only the named parts can be hit ("airways",
-        "units"; all by default), and only between ``near`` and ``far``. With pixels of size 0
-        only shapes the line passes through are found.
+        (POINT_SIZE). If there is none, the nearest element within ``reach`` CSS pixels is taken
+        (the front-most of equally near ones), else None. Only the named parts can be hit
+        ("airways", "units"; all by default).
         """
         names = {"airways", "units"} if parts is None else set(parts)
-        start = np.asarray(near, dtype=float)
-        sight = np.asarray(far, dtype=float) - start
+        start, far = view.sight()
+        sight = far - start
         length = float(np.linalg.norm(sight))
         if not length > 0:
             return None
@@ -130,13 +225,15 @@ class TreePicker:
             return None
         elements, gap, depth = (np.concatenate([kind[k] for kind in measured]) for k in range(3))
         drawn = np.concatenate([np.full(len(kind[0]), kind[3]) for kind in measured])
-        size = pixel[0] + (pixel[1] - pixel[0]) * depth / length  # of a pixel at each shape's depth
+        at_near, at_far = view.pixel_sizes()
+        size = at_near + (at_far - at_near) * depth / length  # of a pixel at each shape's depth
         with np.errstate(divide="ignore", invalid="ignore"):
             pixels = np.where(gap > 0, gap / size, 0.0)
         pixels[~((depth >= 0) & (depth <= length))] = np.inf  # only shapes between near and far
         under = pixels <= drawn
         if under.any():
             return int(elements[np.argmin(np.where(under, depth, np.inf))])
+        pixels /= view.scale  # the reach counts CSS pixels
         nearest = pixels.min()
         if nearest <= reach:
             return int(elements[np.argmin(np.where(pixels == nearest, depth, np.inf))])
@@ -245,21 +342,6 @@ def _cylinder_entries(start, direction, first, axis, length2, radii) -> np.ndarr
     return np.where(entered, np.maximum(enter, 0.0), np.inf)
 
 
-def pixel_sizes(camera, near, far, height: float) -> tuple[float, float]:
-    """The size of a pixel of a view ``height`` pixels high, in world units, at ``near`` and at ``far``.
-
-    In a perspective view a pixel grows with the depth from the camera (along its viewing
-    direction), in parallel projection it is the same everywhere.
-    """
-    if camera.GetParallelProjection():
-        size = 2.0 * camera.GetParallelScale() / height
-        return size, size
-    per_depth = 2.0 * np.tan(np.radians(camera.GetViewAngle()) / 2.0) / height
-    eye, direction = np.asarray(camera.GetPosition()), np.asarray(camera.GetDirectionOfProjection())
-    near_depth, far_depth = (max(0.0, float((np.asarray(end, dtype=float) - eye) @ direction)) for end in (near, far))
-    return per_depth * near_depth, per_depth * far_depth
-
-
 def display_ray(renderer, x: float, y: float) -> tuple[np.ndarray, np.ndarray]:
     """Line of sight through a display point (pixels from the bottom left): near and far end."""
     ends = []
@@ -269,22 +351,6 @@ def display_ray(renderer, x: float, y: float) -> tuple[np.ndarray, np.ndarray]:
         point = np.asarray(renderer.GetWorldPoint(), dtype=float)
         ends.append(point[:3] / point[3] if point[3] else point[:3])
     return ends[0], ends[1]
-
-
-def camera_ray(camera, x: float, y: float, width: float, height: float) -> tuple[np.ndarray, np.ndarray]:
-    """Line of sight from ``camera`` through a point of a view: near and far end.
-
-    ``x`` and ``y`` count pixels from the top left of the view, which is ``width`` x ``height``
-    pixels large, as the page reports where a pointer is (CSS pixels, see ``add_scene_view``).
-    The ends lie on the camera's clipping planes, as those of ``display_ray`` do on a render
-    window of the view's size; the server's render window, whatever its size, plays no part.
-    """
-    matrix = camera.GetCompositeProjectionTransformMatrix(width / height, 0.0, 1.0)
-    to_world = np.linalg.inv([[matrix.GetElement(i, j) for j in range(4)] for i in range(4)])
-    view_x, view_y = 2.0 * x / width - 1.0, 1.0 - 2.0 * y / height
-    ends = to_world @ np.array([[view_x, view_x], [view_y, view_y], [0.0, 1.0], [1.0, 1.0]])
-    near, far = (ends[:3] / ends[3]).T
-    return near, far
 
 
 def click_ray(event: dict, plotter: pv.Plotter) -> tuple[np.ndarray, np.ndarray] | None:

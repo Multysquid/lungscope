@@ -12,15 +12,36 @@ from lungscope.views.picking import (
     PICK_PIXELS,
     ElementPicker,
     TreePicker,
-    camera_ray,
+    ViewPoint,
     display_ray,
-    pixel_sizes,
+    pointer_view,
 )
 
+SIDE = 200  # pixels: the views of these tests are square
 DOWN = ([0.0, 0.0, 20.0], [0.0, 0.0, -20.0])  # a line of sight down the z axis
-PIXEL = (0.01, 0.01)  # parallel projection: a pixel is 0.01 wide at every depth
+PIXEL = 0.01  # a pixel 0.01 wide at every depth (parallel projection)
+EXACT = 1e-6  # pixels so small that only what the line of sight passes through is under it or near it
 TUBE = ([[[-5.0, 0.0, 0.0], [5.0, 0.0, 0.0]]], [1.0], [0])  # element 0 across the line of sight, radius 1
 THINNER = 0.96  # the drawn cylinders (24 sides) and joint spheres (16 x 12) are at least 0.991 and 0.971 radii thick
+
+
+def looking(near, far, pixel: float = PIXEL, perspective: bool = False, scale: float = 1.0) -> ViewPoint:
+    """The middle of a view whose line of sight runs from ``near`` to ``far``, with pixels ``pixel`` wide:
+    in parallel projection everywhere, in perspective one unit before ``near``, where the camera is.
+    ``scale`` pixels make a CSS pixel."""
+    near, far = np.asarray(near, dtype=float), np.asarray(far, dtype=float)
+    length = float(np.linalg.norm(far - near))
+    direction = (far - near) / length
+    across = np.eye(3)[np.argmin(np.abs(direction))]
+    camera = pv.Camera()
+    camera.position, camera.focal_point = near - direction, far
+    camera.up = across - (across @ direction) * direction
+    camera.clipping_range = (1.0, 1.0 + length)
+    if perspective:
+        camera.view_angle = 2 * np.degrees(np.arctan(pixel * SIDE / 2))
+    else:
+        camera.parallel_projection, camera.parallel_scale = True, pixel * SIDE / 2
+    return ViewPoint.of(camera, SIDE / 2, SIDE / 2, SIDE, SIDE, scale)
 
 
 def line(y: float, z: float, element: int) -> tuple:
@@ -29,46 +50,73 @@ def line(y: float, z: float, element: int) -> tuple:
 
 
 def test_tree_picker_takes_what_is_under_the_cursor():
-    assert TreePicker(tubes=TUBE, lines=line(0.0, 3.0, 1)).pick(*DOWN, pixel=PIXEL) == 1  # a line in front of a tube
-    assert TreePicker(tubes=TUBE, lines=line(0.004, 3.0, 1)).pick(*DOWN, pixel=PIXEL) == 1  # 0.4 px off: 1 px wide
-    assert TreePicker(tubes=TUBE, lines=line(0.008, 3.0, 1)).pick(*DOWN, pixel=PIXEL) == 0  # 0.8 px off: the tube
-    assert TreePicker(tubes=TUBE, lines=line(0.02, 3.0, 1)).pick(*DOWN, pixel=PIXEL) == 0  # 2 px beside a tube hit
-    assert TreePicker(tubes=TUBE, lines=line(0.0, -3.0, 1)).pick(*DOWN, pixel=PIXEL) == 0  # a line behind the tube
-    up = DOWN[::-1]
-    assert TreePicker(tubes=TUBE, lines=line(0.0, -3.0, 1)).pick(*up, pixel=PIXEL) == 1  # seen from below
+    down = looking(*DOWN)
+    assert TreePicker(tubes=TUBE, lines=line(0.0, 3.0, 1)).pick(down) == 1  # a line in front of a tube
+    assert TreePicker(tubes=TUBE, lines=line(0.004, 3.0, 1)).pick(down) == 1  # 0.4 px off: 1 px wide
+    assert TreePicker(tubes=TUBE, lines=line(0.008, 3.0, 1)).pick(down) == 0  # 0.8 px off: the tube
+    assert TreePicker(tubes=TUBE, lines=line(0.02, 3.0, 1)).pick(down) == 0  # 2 px beside a tube hit
+    assert TreePicker(tubes=TUBE, lines=line(0.0, -3.0, 1)).pick(down) == 0  # a line behind the tube
+    up = looking(*DOWN[::-1])
+    assert TreePicker(tubes=TUBE, lines=line(0.0, -3.0, 1)).pick(up) == 1  # seen from below
     beside = ([[[-5.0, 1.003, 0.0], [5.0, 1.003, 0.0]]], [1.0], [0])  # its side 0.3 px beside the line of sight
-    assert TreePicker(tubes=beside, lines=line(0.004, -3.0, 1)).pick(*DOWN, pixel=PIXEL) == 1  # what is drawn there
+    assert TreePicker(tubes=beside, lines=line(0.004, -3.0, 1)).pick(down) == 1  # what is drawn there
     dot = TreePicker(tubes=TUBE, dots=([[0.009, 0.0, 3.0]], [9]))  # 0.9 px off, in front: a dot is 2 px wide
-    assert dot.pick(*DOWN, pixel=PIXEL) == 9
+    assert dot.pick(down) == 9
     joint = TreePicker(tubes=TUBE, spheres=([[0.0, 0.0, 5.0]], [0.5], [7]))
-    assert joint.pick(*DOWN, pixel=PIXEL) == 7  # a joint sphere belongs to the element that owns it
+    assert joint.pick(down) == 7  # a joint sphere belongs to the element that owns it
     tube = TreePicker(tubes=TUBE)
-    assert tube.pick([-20.0, 0.0, 0.0], [20.0, 0.0, 0.0]) == 0  # along the axis, through a cap; exact hits only
-    assert tube.pick([-20.0, 0.0, 0.9], [20.0, 0.0, 0.9]) == 0  # inside, along the side
-    assert tube.pick([-20.0, 0.0, 1.1], [20.0, 0.0, 1.1]) is None  # outside
-    assert tube.pick([6.5, 0.0, 20.0], [6.5, 0.0, -20.0]) is None  # beyond the cap
-    assert tube.pick([0.0, 0.0, 20.0], [0.0, 0.0, 5.0], pixel=PIXEL) is None  # it lies beyond the far end
+    assert tube.pick(looking([-20.0, 0.0, 0.0], [20.0, 0.0, 0.0], EXACT)) == 0  # along the axis, through a cap
+    assert tube.pick(looking([-20.0, 0.0, 0.9], [20.0, 0.0, 0.9], EXACT)) == 0  # inside, along the side
+    assert tube.pick(looking([-20.0, 0.0, 1.1], [20.0, 0.0, 1.1], EXACT)) is None  # outside
+    assert tube.pick(looking([6.5, 0.0, 20.0], [6.5, 0.0, -20.0], EXACT)) is None  # beyond the cap
+    assert tube.pick(looking([0.0, 0.0, 20.0], [0.0, 0.0, 5.0])) is None  # it lies beyond the far end
 
 
 def test_tree_picker_tolerance():
     assert PICK_PIXELS == 4
+    down = looking(*DOWN)
     dot = TreePicker(dots=([[0.03, 0.0, 0.0]], [9]))  # 3 px beside the line of sight
-    assert dot.pick(*DOWN, pixel=PIXEL) == 9
-    assert dot.pick(*DOWN, pixel=PIXEL, reach=2) is None
-    assert dot.pick(*DOWN, ["airways"], pixel=PIXEL) is None  # hidden terminal units are never picked
+    assert dot.pick(down) == 9
+    assert dot.pick(down, reach=2) is None
+    assert dot.pick(down, ["airways"]) is None  # hidden terminal units are never picked
+    assert dot.pick(looking(*DOWN, scale=0.5)) is None  # the reach counts CSS pixels: here 3 px are 6 CSS px
     under = TreePicker(lines=line(0.03, 0.0, 1), dots=([[0.0, 0.0, 0.0]], [9]))
-    assert under.pick(*DOWN, pixel=PIXEL) == 9
-    assert under.pick(*DOWN, ["airways"], pixel=PIXEL) == 1  # the units hidden: the line 3 px away
-    assert under.pick(*DOWN, ["airways"]) is None  # with pixels of no size, only what the line of sight hits
+    assert under.pick(down) == 9
+    assert under.pick(down, ["airways"]) == 1  # the units hidden: the line 3 px away
+    assert under.pick(looking(*DOWN, EXACT), ["airways"]) is None  # tiny pixels: only what the line of sight hits
     # the nearest within reach, then the front-most
-    assert TreePicker(dots=([[0.03, 0.0, 5.0], [0.02, 0.0, -5.0]], [12, 13])).pick(*DOWN, pixel=PIXEL) == 13
-    assert TreePicker(dots=([[0.02, 0.0, -5.0], [0.0, 0.02, 5.0]], [13, 12])).pick(*DOWN, pixel=PIXEL) == 12
+    assert TreePicker(dots=([[0.03, 0.0, 5.0], [0.02, 0.0, -5.0]], [12, 13])).pick(down) == 13
+    assert TreePicker(dots=([[0.02, 0.0, -5.0], [0.0, 0.02, 5.0]], [13, 12])).pick(down) == 12
     # in perspective a pixel grows with the depth: of two dots as far off the line of sight, the far one
     # is fewer pixels off
-    perspective = (0.0, 0.04)  # 0.001 per unit of depth from the near end
+    perspective = looking(*DOWN, 0.001, perspective=True)  # 0.001 per unit of depth from the camera at z = 21
     dots = TreePicker(dots=([[0.0, 0.09, 10.0], [0.09, 0.0, -10.0]], [11, 10]))
-    assert dots.pick(*DOWN, pixel=perspective) == 10  # 3 px off at depth 30; the other 9 px off at depth 10
-    assert TreePicker(dots=([[0.0, 0.09, 10.0]], [11])).pick(*DOWN, pixel=perspective) is None
+    assert dots.pick(perspective) == 10  # 2.9 px off at depth 31; the other 8.2 px off at depth 11
+    assert TreePicker(dots=([[0.0, 0.09, 10.0]], [11])).pick(perspective) is None
+
+
+def test_tree_picker_counts_device_pixels():
+    # The browser draws the view in device pixels; a click is picked at the centre of the one under the
+    # pointer, and a line is 1 device pixel wide (half a CSS pixel at a devicePixelRatio of 2).
+    camera = pv.Camera()
+    camera.position, camera.focal_point, camera.up = (0.0, 0.0, 20.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+    camera.clipping_range = (1.0, 40.0)
+    camera.parallel_projection, camera.parallel_scale = True, PIXEL * SIDE / 2  # a CSS pixel is 0.01 wide
+    view = pointer_view(camera, 100.0, 100.0, SIDE, SIDE)  # a mouse at whole pixels: at a pixel's corner
+    assert (view.x, view.y, view.width, view.height, view.scale) == (100.5, 100.5, SIDE, SIDE, 1.0)
+    # a line 0.3 px below the centre of the pixel under the pointer is drawn there, 0.8 px below its corner
+    assert TreePicker(tubes=TUBE, lines=line(-0.008, 3.0, 1)).pick(view) == 1  # (screen y runs down)
+    assert TreePicker(tubes=TUBE, lines=line(-0.008, 3.0, 1)).pick(view.moved(100.0, 100.0)) == 0
+    for ratio, wanted in ((1.0, 1), (2.0, 0)):  # a line 0.4 CSS px from the line of sight
+        view = pointer_view(camera, 100.25, 100.25, SIDE, SIDE, ratio)
+        y = view.sight()[0][1] + 0.004
+        beside = [[[-5.0, y, 3.0], [5.0, y, 3.0]]], [1]
+        assert TreePicker(tubes=TUBE, lines=beside).pick(view) == wanted
+    view = pointer_view(camera, 100.25, 100.75, SIDE, SIDE, 2.0)
+    assert (view.x, view.y, view.width, view.height, view.scale) == (200.5, 201.5, 2 * SIDE, 2 * SIDE, 2.0)
+    assert pointer_view(camera, 17 / 1.75, 0.0, SIDE, SIDE, 1.75).x == 17.5  # on device pixel 17, not 16
+    view = pointer_view(camera, 10.0, 0.0, 1000.4, 600.0)  # trame-vtk's canvas: 1,000 x 600 device pixels
+    assert (view.width, view.height, view.x) == (1000.0, 600.0, 9.5)
 
 
 def tube_shapes(overview, thinner: int | None = None) -> dict:
@@ -102,9 +150,10 @@ def test_tree_picker_agrees_with_element_picker():
         direction = rng.normal(size=3)
         direction /= np.linalg.norm(direction)
         near, far = aim - 100 * direction, aim + 100 * direction
-        found = picker.pick(near, far)
-        assert found is not None and found == exact.pick(near, far)
-        if TreePicker(**tube_shapes(overview, thinner=found)).pick(near, far) == found:
+        view = looking(near, far, EXACT)
+        found = picker.pick(view)
+        assert found is not None and found == exact.pick(view)
+        if TreePicker(**tube_shapes(overview, thinner=found)).pick(view) == found:
             assert cells.pick(near, far) == found
             compared += 1
     assert compared >= 340  # 369 here; 355 to 369 with other seeds
@@ -121,17 +170,17 @@ def test_tree_picker_of_an_overview_without_lines():
     overview = build_overview(mesh)
     assert overview.lines is None
     picker = TreePicker.of(overview)
-    assert picker.pick([-50.0, 0.0, -5.0], [50.0, 0.0, -5.0]) == 0  # through the trachea
+    assert picker.pick(looking([-50.0, 0.0, -5.0], [50.0, 0.0, -5.0], EXACT)) == 0  # through the trachea
     unit, tip = overview.dots.element[0], overview.dots.mesh.points[0]  # a dot at the free end of its unit
     inner = overview.nodes.ends[unit, 0]
     out = (tip - overview.nodes.positions[inner]) / np.linalg.norm(tip - overview.nodes.positions[inner])
-    near, far = tip + out, tip - 2 * out  # seen from beyond the unit's tip, back along it
-    assert picker.pick(near, far, pixel=(0.001, 0.001)) == unit
+    view = looking(tip + out, tip - 2 * out, 0.001)  # seen from beyond the unit's tip, back along it
+    assert picker.pick(view) == unit
     airway = overview.nodes.owner[inner]  # the airway the unit hangs on, and its joint sphere
-    assert airway < 1023 and picker.pick(near, far, ["airways"], pixel=(0.001, 0.001)) == airway  # units hidden
+    assert airway < 1023 and picker.pick(view, ["airways"]) == airway  # units hidden
 
 
-def test_camera_ray_matches_display_ray():
+def test_view_point_sight_matches_display_ray():
     plotter = pv.Plotter(off_screen=True, window_size=(640, 480))
     plotter.add_mesh(pv.Sphere(radius=5.0))
     plotter.camera_position = [(30.0, -60.0, 10.0), (0.0, 0.0, -10.0), (0.0, 0.0, 1.0)]
@@ -141,16 +190,19 @@ def test_camera_ray_matches_display_ray():
     for parallel in (False, True):
         camera.parallel_projection = parallel
         for x, y in points:  # from the top left, as the page counts; display_ray counts from the bottom left
-            ray, wanted = camera_ray(camera, x, y, 640, 480), display_ray(plotter.renderer, x, 480 - y)
-            for got, end in zip(ray, wanted, strict=True):
+            view = ViewPoint.of(camera, x, y, 640, 480)
+            for got, end in zip(view.sight(), display_ray(plotter.renderer, x, 480 - y), strict=True):
                 np.testing.assert_allclose(got, end, rtol=0, atol=1e-9)
+            np.testing.assert_allclose(view.to_screen(view.sight()[1])[0], [[x, y]], rtol=0, atol=1e-6)
 
 
-def test_pixel_sizes():
+def test_view_point_pixel_sizes():
     camera = pv.Camera()
     camera.position, camera.focal_point, camera.view_angle = (0.0, 0.0, 10.0), (0.0, 0.0, 0.0), 30.0
-    near, far = [1.0, 0.0, 8.0], [0.0, 1.0, -10.0]  # at depths 2 and 20
+    camera.clipping_range = (2.0, 20.0)
     per_depth = 2 * np.tan(np.radians(15.0)) / 500
-    np.testing.assert_allclose(pixel_sizes(camera, near, far, 500), [2 * per_depth, 20 * per_depth])
+    for x, y in ((250.0, 250.0), (100.0, 400.0)):  # on the near and the far clipping plane, at depths 2 and 20
+        view = ViewPoint.of(camera, x, y, 500, 500)
+        np.testing.assert_allclose(view.pixel_sizes(), [2 * per_depth, 20 * per_depth])
     camera.parallel_projection, camera.parallel_scale = True, 5.0
-    assert pixel_sizes(camera, near, far, 500) == pytest.approx((0.02, 0.02))
+    assert ViewPoint.of(camera, 100.0, 400.0, 500, 500).pixel_sizes() == pytest.approx((0.02, 0.02))

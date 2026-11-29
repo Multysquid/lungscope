@@ -199,7 +199,7 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     state.pick_modes = ["click"] if charted else []
     state.pick_from = [0, 0]  # where the pointer went down in the 3D view
     state.pick_moved = False  # whether it moved from there before it came up (a drag)
-    state.pick_at = None  # where it came up: [x, y, width, height] in the view (see add_scene_view)
+    state.pick_at = None  # where it came up: [x, y, width, height, ratio] in the view (see add_scene_view)
     popup = {"key": None, "chart": None}  # the chart shown: for which element and quantity
 
     @server.trigger("click_element")
