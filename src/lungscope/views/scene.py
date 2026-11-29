@@ -279,7 +279,7 @@ class LungScene:
         if ray is None:
             return None
         view = ViewPoint.of(camera, 0.0, 0.0, *self.plotter.render_window.GetSize())
-        return view.moved(*view.to_screen(ray[1])[0][0])
+        return view.moved(*view.to_screen(ray[1])[0])
 
     def _add(self, group: str, actor) -> None:
         if group == "units":

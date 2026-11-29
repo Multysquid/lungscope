@@ -120,7 +120,7 @@ def pointing_at(scene, point) -> tuple[dict, list]:
     pointer was."""
     scene.plotter.renderer.ResetCameraClippingRange()
     view = ViewPoint.of(scene.plotter.camera, 0.0, 0.0, *VIEW)
-    x, y = view.to_screen(point)[0][0]
+    x, y = view.to_screen(point)[0]
     near, far = view.moved(x, y).sight()
     return {"mode": "local", "ray": [near.tolist(), far.tolist()]}, [x, y, *VIEW, 1]
 

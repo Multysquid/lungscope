@@ -7,12 +7,12 @@ therefore counts how far the shapes are from the line of sight in pixels of the 
 front-most element drawn under the pointer, else the nearest one within PICK_PIXELS.
 
 The browser draws the view in device pixels, devicePixelRatio of them per CSS pixel, and the
-pointer is on one of them; GL draws a line or a dot where it covers a pixel's centre. A click on
-the overview is therefore picked at the centre of the device pixel under the pointer, along the
-line of sight from the server's camera, which follows the browser's (``pointer_view``); in server
-rendering, at the centre of the pixel of the server's image under it (``remote_view``). Only the
-geometry handed to a picker can be hit, so the lung surface drawn around the tree never hides an
-element.
+pointer is on one of them. GL draws a dot as a square and a line as a band one pixel wide between
+its ends, and a pixel shows what covers it. A click on the overview is therefore picked at the
+centre of the device pixel under the pointer, along the line of sight from the server's camera,
+which follows the browser's (``pointer_view``); in server rendering, at the centre of the pixel of
+the server's image under it (``remote_view``). Only the geometry handed to a picker can be hit, so
+the lung surface drawn around the tree never hides an element.
 """
 
 from collections.abc import Iterable
@@ -29,6 +29,7 @@ from lungscope.views.overview import LINE_WIDTH, POINT_SIZE, Overview
 TOLERANCE = 1e-6  # for the line-cell intersection tests
 PICK_PIXELS = 4  # CSS pixels: with nothing drawn under the pointer, the nearest element this near is picked
 EDGE = 1e-6  # pixels: a position this little before a pixel's edge is on that pixel (CSS pixels x ratio round off)
+TUBES, SPHERES, LINES, DOTS = range(4)  # the kinds of shapes TreePicker measures
 
 
 @dataclass(frozen=True)
@@ -79,14 +80,32 @@ class ViewPoint:
         here, beside = self.sight(), self.moved(self.x + 1.0, self.y).sight()
         return float(np.linalg.norm(beside[0] - here[0])), float(np.linalg.norm(beside[1] - here[1]))
 
-    def to_screen(self, points) -> tuple[np.ndarray, np.ndarray]:
-        """Where points appear in the view, in its pixels from the top left, and their clip w (positive
-        in front of the camera)."""
+    def to_screen(self, points) -> np.ndarray:
+        """Where points in front of the camera appear in the view, in its pixels from the top left."""
+        return self._screen(self._clip(points))
+
+    def segments_on_screen(self, first, last) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Segments from ``first`` to ``last`` as GL draws them in the view: their ends in its pixels
+        from the top left, cut off at the clipping planes, and which segments lie between the planes
+        at all (only those have ends that mean something)."""
+        a, b = self._clip(first), self._clip(last)
+        seen = np.ones(len(a), dtype=bool)
+        for plane in ((0.0, 0.0, 1.0, 0.0), (0.0, 0.0, -1.0, 1.0)):  # depth >= 0 and depth <= 1, times w
+            to_a, to_b = a @ plane, b @ plane
+            seen &= (to_a >= 0) | (to_b >= 0)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                cut = a + (to_a / (to_a - to_b))[:, None] * (b - a)
+            a, b = np.where((to_a < 0)[:, None], cut, a), np.where((to_b < 0)[:, None], cut, b)
+        return self._screen(a), self._screen(b), seen
+
+    def _clip(self, points) -> np.ndarray:
         points = np.atleast_2d(np.asarray(points, dtype=float))
-        clip = np.c_[points, np.ones(len(points))] @ self.matrix.T
+        return np.c_[points, np.ones(len(points))] @ self.matrix.T
+
+    def _screen(self, clip: np.ndarray) -> np.ndarray:
         with np.errstate(divide="ignore", invalid="ignore"):
             x, y = clip[:, 0] / clip[:, 3], clip[:, 1] / clip[:, 3]
-        return np.column_stack([(x + 1.0) / 2.0 * self.width, (1.0 - y) / 2.0 * self.height]), clip[:, 3]
+        return np.column_stack([(x + 1.0) / 2.0 * self.width, (1.0 - y) / 2.0 * self.height])
 
 
 def pointer_view(camera, x: float, y: float, width: float, height: float, ratio: float = 1.0) -> ViewPoint:
@@ -198,9 +217,9 @@ class TreePicker:
         (``ViewPoint.sight``). A shape's distance from it counts in pixels of the view at the
         shape's own depth, and a shape that the line passes through is 0 pixels away. The
         front-most element drawn under the point is taken: a tube or joint sphere that the line
-        passes through, a line within half its width (LINE_WIDTH), a dot within half its size
-        (POINT_SIZE). If there is none, the nearest element within ``reach`` CSS pixels is taken
-        (the front-most of equally near ones), else None. Only the named parts can be hit
+        passes through, or a line or dot where GL draws one on the pixel whose centre is the point
+        (``_drawn_under``). If there is none, the nearest element within ``reach`` CSS pixels is
+        taken (the front-most of equally near ones), else None. Only the named parts can be hit
         ("airways", "units"; all by default).
         """
         names = {"airways", "units"} if parts is None else set(parts)
@@ -209,28 +228,29 @@ class TreePicker:
         length = float(np.linalg.norm(sight))
         if not length > 0:
             return None
-        # per kind of shape: elements, gap in world units, depth along the line of sight, and how far
-        # its drawing reaches from the line or point it shows, in pixels
+        # per kind of shape: the kind, its elements, gaps in world units and depths along the line of sight
         measured = []
         if "airways" in names:
             if self._tubes is not None:
-                measured.append((*_tube_gaps(start, sight, length, *self._tubes), 0.0))
+                measured.append((TUBES, *_tube_gaps(start, sight, length, *self._tubes)))
             if self._spheres is not None:
-                measured.append((*_sphere_gaps(start, sight, length, *self._spheres), 0.0))
+                measured.append((SPHERES, *_sphere_gaps(start, sight, length, *self._spheres)))
             if self._lines is not None:
-                measured.append((*_segment_gaps(start, sight, length, *self._lines), LINE_WIDTH / 2))
+                measured.append((LINES, *_segment_gaps(start, sight, length, *self._lines)))
         if "units" in names and self._dots is not None:
-            measured.append((*_point_gaps(start, sight, length, *self._dots), POINT_SIZE / 2))
+            measured.append((DOTS, *_point_gaps(start, sight, length, *self._dots)))
         if not measured:
             return None
-        elements, gap, depth = (np.concatenate([kind[k] for kind in measured]) for k in range(3))
-        drawn = np.concatenate([np.full(len(kind[0]), kind[3]) for kind in measured])
+        kind = np.concatenate([np.full(len(shapes[1]), shapes[0]) for shapes in measured])
+        index = np.concatenate([np.arange(len(shapes[1])) for shapes in measured])  # within its kind
+        elements, gap, depth = (np.concatenate([shapes[k] for shapes in measured]) for k in (1, 2, 3))
         at_near, at_far = view.pixel_sizes()
         size = at_near + (at_far - at_near) * depth / length  # of a pixel at each shape's depth
         with np.errstate(divide="ignore", invalid="ignore"):
             pixels = np.where(gap > 0, gap / size, 0.0)
         pixels[~((depth >= 0) & (depth <= length))] = np.inf  # only shapes between near and far
-        under = pixels <= drawn
+        under = (kind <= SPHERES) & (pixels == 0)  # tubes and spheres that the line of sight passes through
+        under |= self._drawn_under(view, kind, index, pixels)
         if under.any():
             return int(elements[np.argmin(np.where(under, depth, np.inf))])
         pixels /= view.scale  # the reach counts CSS pixels
@@ -238,6 +258,24 @@ class TreePicker:
         if nearest <= reach:
             return int(elements[np.argmin(np.where(pixels == nearest, depth, np.inf))])
         return None
+
+    def _drawn_under(self, view: ViewPoint, kind: np.ndarray, index: np.ndarray, pixels: np.ndarray) -> np.ndarray:
+        """Which of the measured shapes are lines and dots that GL draws on the pixel whose centre is
+        the view's point: a dot is a square POINT_SIZE pixels wide around it (GL draws no round
+        points), a line covers the pixel as ``_line_covers`` tells. Only shapes this near the line
+        of sight (``pixels``) can be."""
+        under = np.zeros(len(kind), dtype=bool)
+        centre = np.array([view.x, view.y])
+        near = (kind == DOTS) & (pixels < POINT_SIZE)  # a square's corner is POINT_SIZE / sqrt(2) away
+        if near.any():
+            screen = view.to_screen(self._dots[0][index[near]])
+            under[near] = np.all(np.abs(screen - centre) < POINT_SIZE / 2, axis=1)
+        near = np.flatnonzero((kind == LINES) & (pixels < LINE_WIDTH))
+        if near.size:
+            first, axis = self._lines[0][index[near]], self._lines[1][index[near]]
+            a, b, seen = view.segments_on_screen(first, first + axis)
+            under[near[seen]] = _line_covers(a[seen], b[seen], centre)
+        return under
 
 
 def _arrays(points, *values) -> tuple:
@@ -340,6 +378,18 @@ def _cylinder_entries(start, direction, first, axis, length2, radii) -> np.ndarr
     enter, leave = np.maximum(inner, slab_in), np.minimum(outer, slab_out)
     entered = (enter <= leave) & (leave >= 0) & (length2 > 0)
     return np.where(entered, np.maximum(enter, 0.0), np.inf)
+
+
+def _line_covers(first: np.ndarray, last: np.ndarray, centre: np.ndarray) -> np.ndarray:
+    """Whether lines from ``first`` to ``last`` on the screen (pixels) cover the pixel centred at
+    ``centre``, as GL draws them on a multisampled canvas (WebGL's default, which the browser view
+    keeps): a rectangle LINE_WIDTH wide along the line between its ends, without caps."""
+    along, offset = last - first, centre - first
+    length2 = np.einsum("ij,ij->i", along, along)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        position = np.einsum("ij,ij->i", offset, along) / length2  # 0 at the first end, 1 at the last
+        across = np.abs(along[:, 0] * offset[:, 1] - along[:, 1] * offset[:, 0]) / np.sqrt(length2)
+    return (length2 > 0) & (position >= 0) & (position <= 1) & (across <= LINE_WIDTH / 2)
 
 
 def display_ray(renderer, x: float, y: float) -> tuple[np.ndarray, np.ndarray]:

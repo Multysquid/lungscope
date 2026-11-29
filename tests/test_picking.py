@@ -72,6 +72,36 @@ def test_tree_picker_takes_what_is_under_the_cursor():
     assert tube.pick(looking([0.0, 0.0, 20.0], [0.0, 0.0, 5.0])) is None  # it lies beyond the far end
 
 
+def test_tree_picker_takes_dots_and_lines_where_gl_draws_them():
+    down = looking(*DOWN)  # screen x runs along x, screen y against y
+    behind = line(0.0, -3.0, 1)  # under the pointer, behind the rest
+    # a dot is a square of 2 x 2 pixels: 0.8 px right of and below the pointer it covers the pointer's pixel,
+    # where a round dot 2 px wide would leave the line behind it
+    assert TreePicker(lines=behind, dots=([[0.008, -0.008, 3.0]], [9])).pick(down) == 9
+    assert TreePicker(lines=behind, dots=([[0.011, 0.0, 3.0]], [9])).pick(down) == 1  # 1.1 px beside it: not
+    # a line is a band 1 px wide between its ends, without round caps: ending 0.3 px before the pointer, in
+    # line with it, or beginning 0.3 px after it, it leaves the pointer's pixel to the tube behind
+    for ends in ([[-1.0, 0.0, 3.0], [-0.003, 0.0, 3.0]], [[0.003, 0.0, 3.0], [1.0, 0.0, 3.0]]):
+        assert TreePicker(tubes=TUBE, lines=([ends], [1])).pick(down) == 0
+    offset = 0.0045 * np.sqrt(2)  # x + y = offset: a line at 45 degrees, 0.45 px from the line of sight
+    diagonal = [[[offset + 1.0, -1.0, 3.0], [offset - 1.0, 1.0, 3.0]]], [1]
+    assert TreePicker(tubes=TUBE, lines=diagonal).pick(down) == 1  # the band covers the pixel's centre
+
+
+def test_view_point_cuts_segments_at_the_clipping_planes():
+    camera = pv.Camera()
+    camera.position, camera.focal_point, camera.up = (0.0, 0.0, 10.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+    camera.clipping_range = (1.0, 20.0)  # the near plane at z = 9, the far one at z = -10
+    view = ViewPoint.of(camera, 100.0, 100.0, 200.0, 200.0)
+    first = [[1.0, 0.0, 20.0], [1.0, 1.0, -30.0], [0.0, 1.0, 15.0], [2.0, 0.0, 5.0]]
+    last = [[1.0, 0.0, 0.0], [1.0, 1.0, 5.0], [0.0, 1.0, 12.0], [2.0, 2.0, 5.0]]
+    a, b, seen = view.segments_on_screen(first, last)
+    assert seen.tolist() == [True, True, False, True]  # the third lies behind the camera
+    cut = [[1.0, 0.0, 9.0], [1.0, 1.0, -10.0], first[3]]  # the first from behind the camera, the second from beyond
+    np.testing.assert_allclose(a[[0, 1, 3]], view.to_screen(cut), rtol=0, atol=1e-9)
+    np.testing.assert_allclose(b[[0, 1, 3]], view.to_screen([last[0], last[1], last[3]]), rtol=0, atol=1e-9)
+
+
 def test_tree_picker_tolerance():
     assert PICK_PIXELS == 4
     down = looking(*DOWN)
@@ -193,7 +223,7 @@ def test_view_point_sight_matches_display_ray():
             view = ViewPoint.of(camera, x, y, 640, 480)
             for got, end in zip(view.sight(), display_ray(plotter.renderer, x, 480 - y), strict=True):
                 np.testing.assert_allclose(got, end, rtol=0, atol=1e-9)
-            np.testing.assert_allclose(view.to_screen(view.sight()[1])[0], [[x, y]], rtol=0, atol=1e-6)
+            np.testing.assert_allclose(view.to_screen(view.sight()[1]), [[x, y]], rtol=0, atol=1e-6)
 
 
 def test_view_point_pixel_sizes():
