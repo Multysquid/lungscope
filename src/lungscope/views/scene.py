@@ -3,7 +3,9 @@
 ``LungScene`` holds the PyVista plotter and draws the scene for the selections the app hands
 it: the coloring (``show``), the time step (``paint``), the value window and the dynamic color
 range (``set_window``, ``set_dynamic``), which parts are visible, and which element a click hits
-(``element_at``). ``add_scene_view`` puts the scene into the page.
+(``element_at``). In the input mode it shows an input that differs between the samples instead
+(``show_input``): one sample's values, or their mean or standard deviation per element; a new
+sample is drawn as a new time step is. ``add_scene_view`` puts the scene into the page.
 
 A large tree is drawn as an overview (see ``overview``) whose actors are made once: a new
 coloring or time step only gives them new values and a new lookup table, so their points and
@@ -19,13 +21,14 @@ A tree drawn whole in a constant coloring is drawn anew. Hidden elements cannot 
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pyvista as pv
 from trame.widgets import html
 from trame_pyvista.ui import get_viewer, plotter_ui
 
-from lungscope.analysis import TimeQuantity, quantile_range
+from lungscope.analysis import SampledInput, TimeQuantity, quantile_range
 from lungscope.views.coloring import (
     COLORMAP,
     DIVERGING_COLORMAP,
@@ -98,6 +101,29 @@ OVERVIEW_PARTS = (  # the parts of an overview: group (for the visibility switch
     ("airways", "lines", {"line_width": LINE_WIDTH, "lighting": False}),
     ("units", "dots", {"point_size": POINT_SIZE, "lighting": False}),
 )
+MEAN, STD = "mean", "std"  # what of an input the input mode shows, besides a sample's position
+
+
+@dataclass(frozen=True)
+class InputColors:
+    """How an input that differs between the samples is drawn: one sample, their mean, their spread.
+
+    Each is a field (``EndField``) whose steps are not time steps: ``samples`` has one step per
+    sample, ``mean`` and ``std`` one step each. Over all samples, the mean's colors span the
+    samples' values, so that a color means the same value in the mean as in every sample.
+    """
+
+    samples: EndField
+    mean: EndField
+    std: EndField  # from zero up, in the uncertainty colormap
+
+    def at(self, pick) -> tuple[EndField, int]:
+        """The field and its step that show ``pick``: MEAN, STD, or a sample's position."""
+        if pick == MEAN:
+            return self.mean, 0
+        if pick == STD:
+            return self.std, 0
+        return self.samples, int(pick)
 
 
 class LungScene:
@@ -114,6 +140,11 @@ class LungScene:
     an overview is framed on the tree alone, without the lung. The colors start with the dynamic
     range (``dynamic``, see ``set_dynamic``): a quantity over time takes the color range of the
     shown time step. ``legend`` is the legend of what is shown.
+
+    ``inputs`` are the inputs that differ between the samples (from a study), which the input
+    mode shows (``show_input``). They are no "Color by" choices: a mesh array of the same name,
+    such as the mean radius the tree is drawn with, is no choice there. The dynamic range is set
+    apart for them and starts off: an input's colors span the values of all samples.
     """
 
     def __init__(
@@ -123,6 +154,7 @@ class LungScene:
         quantities: Sequence[TimeQuantity] = (),
         lung: pv.PolyData | None = None,
         overview: bool | None = None,
+        inputs: Sequence[SampledInput] = (),
     ) -> None:
         self.mesh = mesh
         self.times = np.zeros(0) if times is None else np.asarray(times, dtype=float)
@@ -132,7 +164,9 @@ class LungScene:
         self.fields = {q.name: _field(q, self.units) for q in quantities} if over_time else {}
         # the quantities that carry every run's values, for the plot of one element
         self.charted = {q.name: q for q in quantities if q.members is not None} if over_time else {}
-        constant = color_options(mesh)
+        self.inputs = {sampled.name: sampled for sampled in inputs}
+        self._input_colors = {name: _input_colors(sampled, self.units) for name, sampled in self.inputs.items()}
+        constant = [name for name in color_options(mesh) if name not in self.inputs]
         self.options = [*constant, *self.fields]
         self.groups = [{"title": CONSTANT, "items": constant}]  # the "Color by" choices, by group
         if over_time:
@@ -148,11 +182,11 @@ class LungScene:
             geometry = build_geometry(mesh)
             self.pieces = (("airways", geometry.airways), ("units", geometry.units))
             self.has_units = geometry.units is not None
-            self.picker = ElementPicker(dict(self.pieces)) if self.charted else None
+            self.picker = ElementPicker(dict(self.pieces)) if self.charted or self.inputs else None
         else:
             self.pieces = ()  # the overview's parts are drawn once, by _add_overview
             self.has_units = self.overview.dots is not None
-            self.picker = TreePicker.of(self.overview) if self.charted else None
+            self.picker = TreePicker.of(self.overview) if self.charted or self.inputs else None
         self.units_visible = self.has_units
 
         self.plotter = pv.Plotter(off_screen=True)
@@ -171,7 +205,13 @@ class LungScene:
         self._shown = None  # per element: which ones the value window shows; None: all
         self._table = None  # the painted parts' lookup table: (coloring, range) it was made for
         self._drawn = None  # a tree drawn whole: for which (shown, range) its parts were made
-        self.dynamic = True  # whether the colors span the values drawn now (see set_dynamic)
+        # what the shown field's steps are: "time" steps (show, paint) or "samples" (show_input)
+        self._over = "time"
+        self._sample = 0  # the shown step of an input's field: a sample's position, or 0
+        # whether the colors span the values drawn now (see set_dynamic), for each kind of field
+        self._dynamic = {"time": True, "samples": False}
+        self.input_by = None  # the input shown by show_input, and which of it (MEAN, STD or a position)
+        self.input_pick = None
         if self.overview is not None:
             self._add_overview()
         self.color_by = DEFAULT_COLOR_BY if DEFAULT_COLOR_BY in self.options else self.options[0]
@@ -191,7 +231,13 @@ class LungScene:
     @property
     def changes_over_time(self) -> bool:
         """Whether the shown coloring changes with the time step."""
-        return self._field is not None
+        return self._field is not None and self._over == "time"
+
+    @property
+    def dynamic(self) -> bool:
+        """Whether the colors span the values drawn now (see ``set_dynamic``): for an input in the
+        input mode, which has its own setting, else for the "Color by" choices."""
+        return self._dynamic[self._over]
 
     def show(self, name: str) -> dict | None:
         """Color the airways and terminal units by one "Color by" choice; returns its legend.
@@ -201,6 +247,7 @@ class LungScene:
         tree keeps its actors (see ``_recolor``), and its legend notes what it draws as lines and
         dots (``note``).
         """
+        self._over = "time"
         self.color_by = name
         self._field = self.fields.get(name)
         self._spec = None if self._field is not None else color_spec(self.mesh, name)
@@ -217,6 +264,30 @@ class LungScene:
         self._update()
         return self.legend
 
+    def show_input(self, name: str, pick) -> dict | None:
+        """Color the tree by an input that differs between the samples (``inputs``); returns its legend.
+
+        ``pick`` is a sample's position (a row of ``inputs[name].members``), MEAN or STD: that
+        sample's values, or their mean or standard deviation over the samples per element. Such a
+        coloring does not change over time. Another sample of the same input is drawn as a new
+        time step is: the value window stays, and a tree drawn whole keeps its actors. Another input,
+        or its mean or spread, is a new coloring: the value window opens to its whole range again.
+        The overview always keeps its actors.
+        """
+        field, step = self._input_colors[name].at(pick)
+        self._over, self._sample = "samples", step
+        self.input_by, self.input_pick = name, pick
+        if field is not self._field:
+            self._field, self._spec = field, None
+            self._window = None
+            self._table = None
+            if self.overview is None:
+                self._clear()
+                self._add_field_parts()
+        self._paint_values()
+        self._update()
+        return self.legend
+
     def paint(self, step: int) -> dict | None:
         """Put the shown quantity's values of time step ``step`` on the geometry.
 
@@ -224,10 +295,11 @@ class LungScene:
         by a hash of their content and fetches them later, and the server answers from the array
         object the hash was made for, so an array must not change after it was sent. A value
         window shows the elements whose values of this step reach into it, and the dynamic range
-        spans the values of this step: returns the legend where that changed it, else None.
+        spans the values of this step: returns the legend where that changed it, else None. While
+        an input is shown (``show_input``), the step is only kept for the next quantity.
         """
         self._step = int(step)
-        if self._field is None:
+        if not self.changes_over_time:
             return None
         self._paint_values()
         if self._window is None and not self.dynamic:
@@ -264,11 +336,13 @@ class LungScene:
         RANGE_QUANTILES, as ``field_range`` takes them for a step. A spread still starts at zero,
         values of both signs stay centered on zero, blocks of one color per value keep their
         colors. Without it, the colors span the coloring's whole range, the same at every step.
+        It is set for what is shown: the "Color by" choices, or in the input mode the inputs, where
+        it spans the shown sample's values, or without it those of all samples.
         """
         dynamic = bool(dynamic)
         if dynamic == self.dynamic:
             return None
-        self.dynamic = dynamic
+        self._dynamic[self._over] = dynamic
         return self.legend if self._update() else None
 
     def _set_legend(self, legend: dict | None) -> dict | None:
@@ -276,6 +350,21 @@ class LungScene:
         if legend is not None and self._note is not None:
             legend = {**legend, "note": " ".join(filter(None, (legend.get("note"), self._note)))}
         self.legend = legend
+        return legend
+
+    def _input_legend(self, legend: dict | None) -> dict | None:
+        """The legend of an input in the input mode: which sample, or the mean or spread over them.
+
+        ``over_samples`` marks it, so that the dynamic range speaks of samples, not time steps.
+        """
+        if legend is None:
+            return None
+        legend = {key: value for key, value in legend.items() if key != "over_time"}
+        legend["over_samples"] = True
+        if self.input_pick not in (MEAN, STD):
+            sampled = self.inputs[self.input_by]
+            unit = f" [{sampled.unit}]" if sampled.unit else ""
+            legend["title"] = f"{sampled.name}{unit}, sample {int(sampled.realizations[int(self.input_pick)])}"
         return legend
 
     def set_units_visible(self, visible: bool) -> None:
@@ -381,29 +470,43 @@ class LungScene:
             self._cells[actor] = DrawnCells(drawn)
             self._add(group, actor)
 
+    @property
+    def _shown_step(self) -> int:
+        """The shown step of the field: the time step of a quantity, the sample of an input."""
+        return self._sample if self._over == "samples" else self._step
+
+    @property
+    def _coloring(self) -> tuple:
+        """What is shown, as far as the lookup table goes: a "Color by" choice, or an input's
+        samples, mean or spread (its samples share one table)."""
+        if self._over == "samples":
+            return ("input", self.input_by, self.input_pick if self.input_pick in (MEAN, STD) else "samples")
+        return ("color_by", self.color_by)
+
     def _paint_values(self) -> None:
-        """Put the field's values of the current time step on the parts colored point by point."""
+        """Put the field's values of the shown step on the parts colored point by point."""
         for actor, drawn, element, position in self._painted:
-            drawn.point_data[FIELD_ARRAY] = drawn_values(self._field, self._step, element, position)
+            drawn.point_data[FIELD_ARRAY] = drawn_values(self._field, self._shown_step, element, position)
             actor.mapper.Update()  # the browser view sends the mapper's input without rendering first
 
     def _ranges(self) -> tuple[np.ndarray, np.ndarray] | None:
         """The smallest and the largest value each element draws now; None for the solid color."""
         if self._field is not None:
-            return field_values(self._field, self._step, self.units)
+            return field_values(self._field, self._shown_step, self.units)
         values = element_values(self._spec)
         return None if values is None else (values, values)
 
     def _color_range(self, ranges, shown) -> tuple[float, float] | None:
         """The values the colors span now (see ``set_dynamic``); None: the coloring's own range."""
         if self._field is not None:
+            step = self._shown_step
             if not self.dynamic:
                 return field_range(self._field)
             if self._window is not None:
-                window = field_dynamic_range(self._field, self._step, self.units, shown, self._window)
+                window = field_dynamic_range(self._field, step, self.units, shown, self._window)
                 if window is not None:
                     return window
-            return field_range(self._field, self._step)
+            return field_range(self._field, step)
         if not self.dynamic or self._window is None or self._spec.n_classes:
             return None
         return dynamic_range(*ranges, shown, self._window)
@@ -434,13 +537,15 @@ class LungScene:
             for actor, *_ in self._painted:
                 changed |= self._cells[actor].keep(shown)
             self._set_visibility()
-            table = (self.color_by, clim)
+            table = (self._coloring, clim)
             if table != self._table:
                 self._table = table
                 self._map_values(clim)
                 changed = True
         if self._field is not None:
             legend = field_legend(self._field, clim=clim)
+            if self._over == "samples":
+                legend = self._input_legend(legend)
         else:
             legend = color_legend(self._spec, clim=clim)
         before = self.legend
@@ -590,19 +695,56 @@ def _view_point(at) -> tuple[float, float, float, float, float] | None:
 
 
 def _field(quantity: TimeQuantity, units: np.ndarray) -> EndField:
-    """How a quantity is drawn: its colormap, its scale and its color ranges.
+    """How a quantity is drawn: its colormap, its scale and its color ranges (see ``_end_field``)."""
+    return _end_field(
+        quantity.label, quantity.start, quantity.end, units, quantity.signed, quantity.uncertain, quantity.unit
+    )
 
-    The color ranges, over all time steps and per step, span the values that are drawn between
-    the quantiles RANGE_QUANTILES. A spread (``uncertain``) gets the single-hue uncertainty
-    colormap, from zero (certain) up; values of both signs a diverging colormap centered on zero,
-    on a log scale where their sizes span decades (``log_scale_from``); other values the default
-    one. A terminal unit shows the value at its first end only (``units``: which elements are
-    terminal units), so the value at its last end does not widen the range.
+
+def _input_colors(sampled: SampledInput, units: np.ndarray) -> InputColors:
+    """How an input that differs between the samples is drawn (see ``InputColors``).
+
+    Its samples are the steps of one field, colored like a quantity over time (``_end_field``):
+    values of both signs get the diverging colormap. Its mean takes the samples' color range over
+    all samples and their scale; its standard deviation the uncertainty colormap from zero.
     """
-    drawn = np.concatenate([quantity.start, np.where(units, quantity.start, quantity.end)], axis=1)
+    members = np.asarray(sampled.members, dtype=float)
+    finite = members[np.isfinite(members)]
+    signed = bool(finite.size and finite.min() < 0 < finite.max())
+    unit = f" [{sampled.unit}]" if sampled.unit else ""
+    samples = _end_field(f"{sampled.name}{unit}", members, members, units, signed=signed, unit=sampled.unit)
+    mean = np.asarray(sampled.mean.values, dtype=float)[None, :]
+    mean_field = _end_field(sampled.mean.label, mean, mean, units, signed=signed, unit=sampled.unit)
+    std = np.asarray(sampled.std.values, dtype=float)[None, :]
+    return InputColors(
+        samples,
+        replace(mean_field, lo=samples.lo, hi=samples.hi, log_from=samples.log_from),
+        _end_field(sampled.std.label, std, std, units, uncertain=True, unit=sampled.unit),
+    )
+
+
+def _end_field(
+    label: str,
+    start: np.ndarray,
+    end: np.ndarray,
+    units: np.ndarray,
+    signed: bool = False,
+    uncertain: bool = False,
+    unit: str = "",
+) -> EndField:
+    """How values per step and element, at both element ends, are drawn: colormap, scale, ranges.
+
+    The color ranges, over all steps and per step, span the values that are drawn between the
+    quantiles RANGE_QUANTILES. A spread (``uncertain``) gets the single-hue uncertainty colormap,
+    from zero (certain) up; values of both signs (``signed``) a diverging colormap centered on
+    zero, on a log scale where their sizes span decades (``log_scale_from``); other values the
+    default one. A terminal unit shows the value at its first end only (``units``: which elements
+    are terminal units), so the value at its last end does not widen the range.
+    """
+    drawn = np.concatenate([start, np.where(units, start, end)], axis=1)
     low, high = RANGE_QUANTILES
     log_from = None
-    if quantity.signed:
+    if signed:
         sizes = np.abs(drawn)
         top, step_top = quantile_range(sizes, high, high)[1], quantile_range(sizes, high, high, axis=1)[1]
         (lo, hi), (step_lo, step_hi) = (-top, top), (-step_top, step_top)
@@ -610,17 +752,17 @@ def _field(quantity: TimeQuantity, units: np.ndarray) -> EndField:
     else:
         (lo, hi), (step_lo, step_hi) = quantile_range(drawn, low, high), quantile_range(drawn, low, high, axis=1)
         cmap = COLORMAP
-        if quantity.uncertain:
+        if uncertain:
             lo, step_lo, cmap = 0.0, np.zeros_like(step_lo), UNCERTAINTY_COLORMAP
     return EndField(
-        quantity.label,
-        quantity.start,
-        quantity.end,
+        label,
+        start,
+        end,
         lo,
         hi,
         cmap=cmap,
         step_lo=step_lo,
         step_hi=step_hi,
         log_from=log_from,
-        unit=quantity.unit,
+        unit=unit,
     )

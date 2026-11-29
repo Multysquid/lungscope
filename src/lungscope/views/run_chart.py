@@ -6,6 +6,10 @@ each run's difference from the mean, where a spread too small to see beside the 
 (pressures of hundreds of Pa differ by hundredths of a Pa between the runs). A vertical line
 marks the selected time step. ``add_run_chart`` puts the chart into the page.
 
+In the input mode the plot shows an input of the element instead (``sample_chart``): its value
+in every sample as a dot, with the mean and a band of one standard deviation around it, and the
+picked sample marked.
+
 Plotly lays the two panels out once (``PANELS``); each chart then fills in its traces and titles
 as plain data. That is the figure plotly's figure objects would make, without their checks of
 every property, which took 30 ms per chart, and 0.1 s for the first one, on every new click.
@@ -68,6 +72,13 @@ def _panels() -> dict:
 
 
 PANELS = _panels()
+ONE_PANEL = {  # the layout of the chart of an input in every sample: one panel, styled as PANELS
+    **{key: PANELS[key] for key in ("margin", "font", "paper_bgcolor", "plot_bgcolor", "hoverlabel")},
+    "hovermode": "closest",
+    "legend": {**PANELS["legend"], "y": -0.2},
+    "xaxis": {**AXIS, "title": {"text": "sample", "font": {"size": 11, "color": TEXT_COLOR}}},
+    "yaxis": {**AXIS},
+}
 
 
 @dataclass
@@ -166,6 +177,94 @@ def figure_at(chart: RunChart, step: int) -> dict:
     }
     shapes = [{**line, "xref": "x", "yref": "y domain"}, {**line, "xref": "x2", "yref": "y2 domain"}]
     return {"data": chart.figure["data"], "layout": {**chart.figure["layout"], "shapes": shapes}}
+
+
+@dataclass
+class SampleChart:
+    """The chart of one element's input: its value in every sample, their mean and spread."""
+
+    figure: dict  # Plotly figure (data and layout) without the picked sample
+    ids: np.ndarray  # the sample ids, along the x axis
+    values: np.ndarray  # the element's value in each sample, NaN where it has none
+    spread: Spread  # over the samples: mean, std (ddof = 1), lowest and highest value
+    digits: int
+    unit: str
+
+
+def sample_chart(ids, values, label: str, unit: str, revision: str) -> SampleChart | None:
+    """Chart of one element's input in every sample, ``values`` (realization,); None if it has none.
+
+    A dot per sample at its value, the mean as a line and a band of one standard deviation (the
+    sample standard deviation, ddof = 1) around it. ``label`` and ``unit`` name the input;
+    ``revision`` names the element and input: while it stays the same, Plotly keeps the reader's
+    zoom when the figure is replaced.
+    """
+    ids = np.asarray(ids)
+    values = np.asarray(values, dtype=float)
+    if not np.isfinite(values).any():
+        return None
+    spread = run_spread(values[:, None])
+    digits = _decimals(spread)
+    mean = float(spread.mean[0])
+    std = float(spread.std[0]) if np.isfinite(spread.std[0]) else 0.0  # NaN: a value in one sample only
+    suffix = f" {unit}" if unit else ""
+    ends = [float(ids.min()) - 0.5, float(ids.max()) + 0.5]
+    data = [
+        {"x": ends, "y": _data([mean - std] * 2, digits), "mode": "lines", "line": {"width": 0},
+         "hoverinfo": "skip", "showlegend": False, "legendgroup": "band"},
+        {"x": ends, "y": _data([mean + std] * 2, digits), "mode": "lines", "line": {"width": 0}, "fill": "tonexty",
+         "fillcolor": BAND_COLOR, "name": "mean ± std", "legendgroup": "band", "hoverinfo": "skip"},
+        {"x": ends, "y": _data([mean] * 2, digits), "mode": "lines", "line": {"color": MEAN_COLOR, "width": 2},
+         "name": "mean", "hoverinfo": "skip"},
+        {"x": [int(i) for i in ids], "y": _data(values, digits), "mode": "markers", "name": "each sample",
+         "marker": {"color": RUN_COLOR, "size": 8},
+         "hovertemplate": f"sample %{{x}}: %{{y:.{digits}f}}{suffix}<extra></extra>"},
+    ]
+    layout = copy.deepcopy(ONE_PANEL)
+    layout["xaxis"]["range"] = ends
+    if len(ids) <= 20:
+        layout["xaxis"]["dtick"] = 1  # a tick for every sample
+    layout["annotations"] = [_panel_title(f"{label} [{unit}]" if unit else label, 1.0)]
+    layout["uirevision"] = revision
+    figure = {"data": [{"type": "scatter", **trace} for trace in data], "layout": layout}
+    return SampleChart(figure, ids, values, spread, digits, unit)
+
+
+def sample_figure_at(chart: SampleChart, pick) -> dict:
+    """The chart's figure with the picked sample marked (``pick``: its position); else unmarked."""
+    if not isinstance(pick, int) or not 0 <= pick < len(chart.ids):
+        return chart.figure
+    sample, value = int(chart.ids[pick]), chart.values[pick]
+    marker = {
+        "type": "scatter", "x": [sample], "y": _data([value], chart.digits), "mode": "markers",
+        "marker": {"color": MEAN_COLOR, "size": 13, "line": {"color": "#ffffff", "width": 2}},
+        "name": f"sample {sample}", "hoverinfo": "skip",
+    }
+    line = {
+        "type": "line", "x0": sample, "x1": sample, "xref": "x", "y0": 0, "y1": 1, "yref": "y domain",
+        "layer": "below", "line": {"color": AXIS_COLOR, "width": 1},
+    }
+    return {"data": [*chart.figure["data"], marker], "layout": {**chart.figure["layout"], "shapes": [line]}}
+
+
+def sample_readout(chart: SampleChart, pick) -> dict:
+    """What the chart shows for ``pick``, in words: the picked sample's value, then the statistics."""
+    suffix = f" {chart.unit}" if chart.unit else ""
+
+    def number(value: float) -> str:
+        return f"{value:.{chart.digits}f}" if np.isfinite(value) else "none"
+
+    spread, items = chart.spread, []
+    if isinstance(pick, int) and 0 <= pick < len(chart.ids):
+        value = chart.values[pick]
+        shown = number(value) + (suffix if np.isfinite(value) else "")
+        items.append({"label": f"sample {int(chart.ids[pick])}", "value": shown})
+    items += [
+        {"label": "mean", "value": f"{number(spread.mean[0])}{suffix}"},
+        {"label": "std", "value": f"{number(spread.std[0]) if np.isfinite(spread.std[0]) else '–'}{suffix}"},
+        {"label": "min–max", "value": f"{number(spread.lo[0])} – {number(spread.hi[0])}{suffix}"},
+    ]
+    return {"time": "", "items": items}
 
 
 def _panel_title(text: str, top: float) -> dict:

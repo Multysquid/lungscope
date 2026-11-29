@@ -33,9 +33,15 @@ Public interface
     values drawn now, at this time step and within the window (``dynamic``, on to begin with),
     or the whole range. Both, and ``paint`` where they make the step change it, return the new
     legend, else None.
-  - ``update_view()`` sends the changes to the browser; call it after ``show``, ``paint``,
-    ``set_window``, ``set_dynamic`` or a visibility change. The server renders an image of the
-    view only in server rendering, and a page that opens gets the whole scene.
+  - The input mode: ``inputs`` are the inputs that differ between the samples (``SampledInput``
+    from ``analysis``, by name); ``show_input(name, pick)`` colors by one of them, ``pick`` being
+    a sample's position, ``MEAN`` or ``STD`` (the mean or the standard deviation over the samples
+    per element), and returns the legend. The value window keeps working; the dynamic range is
+    set apart for the inputs (off to begin with: the colors span all samples' values), and
+    ``dynamic`` is that of what is shown.
+  - ``update_view()`` sends the changes to the browser; call it after ``show``, ``show_input``,
+    ``paint``, ``set_window``, ``set_dynamic`` or a visibility change. The server renders an
+    image of the view only in server rendering, and a page that opens gets the whole scene.
 - ``add_scene_view(scene, click)``: the scene's view in the page, rendered in the browser
   (server rendering from the view's menu); ``click(event, moved, at)``.
 - ``add_legend()``: the legend of the coloring (state variable ``legend``); on an overview it
@@ -47,6 +53,12 @@ Public interface
   ``figure_at(chart, step)`` marks a time step, ``element_title(mesh, element, is_unit)``
   names the element.
 - ``add_run_chart(state_name, height)``: the plot's widget.
+- ``sample_chart(ids, values, label, unit, revision)``: the plot of one element's input in every
+  sample, a ``SampleChart`` (or None if it has no value); ``sample_figure_at(chart, pick)`` marks
+  the picked sample, ``sample_readout(chart, pick)`` says what the plot shows.
+- ``sample_panel(sampled)``: what the input mode's bottom panel shows of an input, as plain
+  data: a table of the samples and a chart of each sample's lowest to highest value.
+  ``add_sample_picker(height)``: the panel, which picks a sample (state ``input_pick``).
 - ``add_demo_view()``: the starter scene, which needs no simulation files.
 
 Modules: ``geometry`` (tubes, spheres, nodes), ``overview`` (the overview of a large tree),
@@ -55,7 +67,7 @@ choices, legends, quantities over time), ``picking`` (what a click hits: the dra
 an overview what is drawn within a few pixels), ``rendering`` (server images only in server
 rendering), ``updates`` (an update sends only what changed), ``update_order`` (the browser
 applies the scene's updates one at a time, in order; with its script in ``serve/``), ``scene``,
-``legend``, ``run_chart`` and ``demo``.
+``legend``, ``run_chart``, ``sample_picker`` and ``demo``.
 """
 
 from lungscope.views.demo import add_demo_view
@@ -64,23 +76,36 @@ from lungscope.views.legend import add_legend
 from lungscope.views.lung_shape import lobe_surface
 from lungscope.views.run_chart import (
     RunChart,
+    SampleChart,
     add_run_chart,
     element_title,
     figure_at,
     run_chart,
+    sample_chart,
+    sample_figure_at,
+    sample_readout,
 )
-from lungscope.views.scene import LungScene, add_scene_view
+from lungscope.views.sample_picker import add_sample_picker, sample_panel
+from lungscope.views.scene import MEAN, STD, LungScene, add_scene_view
 
 __all__ = [
+    "MEAN",
+    "STD",
     "LungScene",
     "RunChart",
+    "SampleChart",
     "add_demo_view",
     "add_legend",
     "add_run_chart",
+    "add_sample_picker",
     "add_scene_view",
     "element_title",
     "entity_mesh",
     "figure_at",
     "lobe_surface",
     "run_chart",
+    "sample_chart",
+    "sample_figure_at",
+    "sample_panel",
+    "sample_readout",
 ]

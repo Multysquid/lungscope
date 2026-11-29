@@ -17,6 +17,13 @@ builds the trame layout and coordinates the selections between the views: the co
 ("Color by"), the time step (time bar and playback), the value window and the dynamic range (the
 legend's slider and switch) and the clicked element, whose runs a popup plots. A click opens the popup with the quantity shown, or the pressure while the coloring does
 not change over time; the popup follows the time step and the coloring until it is closed.
+
+A study whose inputs differ between the samples (such as a random elasticity field) gets an
+Input/Output mode switch in the top left corner. The output mode is the viewer described above.
+The input mode shows the model's inputs instead: the side panel lists the inputs that differ
+between the samples, the bottom panel (in place of the time bar) picks a sample, or the mean or
+the standard deviation over the samples, from a table and a chart of each sample's values, and
+the popup plots the clicked element's input in every sample.
 """
 
 import argparse
@@ -25,24 +32,32 @@ import math
 import os
 from pathlib import Path
 
+import numpy as np
 from trame.app import asynchronous, get_server
 from trame.ui.vuetify3 import SinglePageLayout, SinglePageWithDrawerLayout
 from trame.widgets import html
 from trame.widgets import vuetify3 as v3
 
-from lungscope.analysis import fit_lobes, terminal_unit_centres, time_quantities
+from lungscope.analysis import SampledInput, fit_lobes, sampled_inputs, terminal_unit_centres, time_quantities
 from lungscope.data import load_lobes, load_mesh, load_study, read_input, save_lobe_transform
 from lungscope.views import (
+    MEAN,
+    STD,
     LungScene,
     add_demo_view,
     add_legend,
     add_run_chart,
+    add_sample_picker,
     add_scene_view,
     element_title,
     entity_mesh,
     figure_at,
     lobe_surface,
     run_chart,
+    sample_chart,
+    sample_figure_at,
+    sample_panel,
+    sample_readout,
 )
 
 TAB_TITLE = "LungScope"  # the browser tab's title; trame's default is "Trame"
@@ -51,6 +66,8 @@ MUTED = "#898781"
 DRAWER_WIDTH = 260
 POPUP_WIDTH = 480
 CHART_HEIGHT = 340
+SAMPLE_PANEL_HEIGHT = 210  # the input mode's bottom panel, in place of the time bar
+MODE_TIP = "Input/Output mode: the model's inputs, one sample at a time, or its outputs over time"
 DEFAULT_SPEED = 5  # time steps per second
 MAX_SPEED = 20
 FAST = 4  # the fast buttons play this many times faster than the speed slider
@@ -102,7 +119,8 @@ def main() -> None:
             lung = lobe_surface([lobe.mask for lobe in lobes.lobes], placed)
         if args.study is not None:
             study = load_study(path)
-            scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study), lung=lung)
+            quantities, inputs = time_quantities(study), sampled_inputs(study)
+            scene = LungScene(entity_mesh(study), study["time"].values, quantities, lung=lung, inputs=inputs)
             build_viewer(server, scene, f"{path.parent.name} ({study.sizes['realization']} samples)")
         else:
             build_viewer(server, LungScene(load_mesh(path), lung=lung), path.name)
@@ -183,11 +201,19 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     ``speed``), the visible parts (``show_units``, ``show_lung``) and the clicked element
     (``pick_element``, None while the popup is closed). Each change redraws the views it concerns.
     A new coloring opens the value window to its whole range.
+
+    The mode (``mode``: "output", or "input" where the scene has inputs that differ between the
+    samples) decides what is shown. The input mode shows one input (``input_by``) and of it one
+    sample, by its position, or its mean or standard deviation over the samples (``input_pick``:
+    a position, MEAN or STD). Another sample keeps the value window, as another time step does;
+    the dynamic range has a setting of its own in each mode (see ``LungScene.set_dynamic``). The
+    output mode keeps its coloring and time step for the way back; playback stops on the way in.
     """
     state = server.state
     times = scene.times
     last = len(times) - 1
     charted = scene.charted
+    inputs = scene.inputs
     state.trame__title = "LungScope"
     state.times = [float(t) for t in times]
     state.time_index = 0
@@ -203,11 +229,19 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     state.pick_element = None  # the element the popup shows, None while it is closed
     state.pick = None  # the popup's text: title, subtitle, note, readout, missing
     state.pick_chart = {"data": [], "layout": {}}  # its Plotly figure
-    state.pick_modes = ["click"] if charted else []
+    state.pick_modes = ["click"] if charted or inputs else []
     state.pick_from = [0, 0]  # where the pointer went down in the 3D view
     state.pick_moved = False  # whether it moved from there before it came up (a drag)
     state.pick_at = None  # where it came up: [x, y, width, height, ratio] in the view (see add_scene_view)
-    popup = {"key": None, "chart": None}  # the chart shown: for which element and quantity
+    state.has_inputs = bool(inputs)
+    state.mode = "output"
+    state.input_items = [  # the side panel's list in the input mode
+        {"name": name, "where": _where_defined(sampled, scene.units)} for name, sampled in inputs.items()
+    ]
+    state.input_by = next(iter(inputs), None)
+    state.input_pick = 0  # the first sample
+    state.input_panel = sample_panel(inputs[state.input_by]) if inputs else None
+    popup = {"key": None, "chart": None}  # the chart shown: for which element and quantity or input
 
     @server.trigger("click_element")
     def on_click(event=None, moved=False, at=None, *_) -> None:
@@ -218,14 +252,30 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
         if element is not None:
             state.pick_element = element
 
+    def in_input_mode() -> bool:
+        return state.mode == "input" and state.input_by in inputs
+
+    def picked(sampled: SampledInput):
+        """What of the input the input mode shows: MEAN, STD, or a sample's position within range."""
+        pick = state.input_pick
+        if pick in (MEAN, STD):
+            return pick
+        try:
+            return min(max(int(pick), 0), len(sampled.realizations) - 1)
+        except (TypeError, ValueError):
+            return 0
+
     def update_popup() -> None:
-        """Fill the popup for the selected element and the current time step, or close it."""
+        """Fill the popup for the selected element and the current time step or sample, or close it."""
         element = state.pick_element
-        if element is None or not charted:
+        if element is None or not (charted or in_input_mode()):
             popup["key"] = popup["chart"] = None
             state.pick = None
             return
         element = int(element)
+        if in_input_mode():
+            update_input_popup(element)
+            return
         quantity = charted.get(state.color_by) or next(iter(charted.values()))
         if popup["key"] != (element, quantity.name):
             popup["key"] = (element, quantity.name)
@@ -248,17 +298,76 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
         if chart:
             state.pick_chart = figure_at(chart, step)
 
+    def update_input_popup(element: int) -> None:
+        """The popup in the input mode: the element's value of the shown input in every sample."""
+        sampled = inputs[state.input_by]
+        if popup["key"] != (element, "input", sampled.name):
+            popup["key"] = (element, "input", sampled.name)
+            popup["chart"] = sample_chart(
+                sampled.realizations,
+                sampled.members[:, element],
+                sampled.name,
+                sampled.unit,
+                revision=f"{element}/input/{sampled.name}",
+            )
+        chart, pick = popup["chart"], picked(sampled)
+        unit = f" [{sampled.unit}]" if sampled.unit else ""
+        state.pick = {
+            "title": element_title(scene.mesh, element, bool(scene.units[element])),
+            "subtitle": f"{sampled.name}{unit} in {len(sampled.realizations)} samples",
+            "note": "",
+            "readout": sample_readout(chart, pick) if chart else None,
+            "missing": "" if chart else f"The {sampled.name} is not defined for this element.",
+        }
+        if chart:
+            state.pick_chart = sample_figure_at(chart, pick)
+
+    def show_mode() -> None:
+        """Show what the mode shows: the input picked, or the coloring of the output mode.
+
+        A new coloring opens the value window to its whole range; another sample of the same input
+        keeps it. The legend's switch shows the dynamic range of the mode.
+        """
+        if in_input_mode():
+            sampled = inputs[state.input_by]
+            state.legend = scene.show_input(sampled.name, picked(sampled))
+        elif state.color_by in scene.options:
+            state.legend = scene.show(state.color_by)
+        if not scene.is_window(state.value_window):
+            state.value_window = _whole_range(state.legend)
+        state.dynamic_range = scene.dynamic
+        scene.update_view()
+        update_popup()
+
     @state.change("pick_element")
     def on_pick_element(**_):
         update_popup()
 
     @state.change("color_by")
     def on_color_by(color_by, **_):
-        if color_by in scene.options:
+        if color_by in scene.options and not in_input_mode():
             state.legend = scene.show(color_by)
             state.value_window = _whole_range(state.legend)
             scene.update_view()
             update_popup()
+
+    @state.change("mode")
+    def on_mode(mode, **_):
+        if mode == "input":
+            state.play = 0  # the time bar makes way for the samples
+        show_mode()
+
+    @state.change("input_by")
+    def on_input_by(input_by, **_):
+        if input_by in inputs:
+            state.input_panel = sample_panel(inputs[input_by])
+            if in_input_mode():
+                show_mode()
+
+    @state.change("input_pick")
+    def on_input_pick(**_):
+        if in_input_mode():
+            show_mode()
 
     window = {"task": None, "asked": 0}  # the latest window comes in while the one before is drawn
 
@@ -309,7 +418,7 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
             state.legend = legend
         if scene.changes_over_time:
             scene.update_view()
-        if state.pick_element is not None:
+        if state.pick_element is not None and not in_input_mode():
             update_popup()
 
     playback = {"task": None}
@@ -366,8 +475,12 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
             v3.VSpacer()
             v3.VSwitch(v_if="has_units", v_model=("show_units",), label="Terminal units", **switch)
             v3.VSwitch(v_if="has_lung", v_model=("show_lung",), label="Lung", **switch)
-        with layout.drawer:
-            _color_by_list()
+        with layout.drawer, html.Div(classes="d-flex flex-column fill-height"):
+            _mode_switch()
+            with html.Div(v_if="mode !== 'input'", style="flex: 1 1 0; min-height: 0"):
+                _color_by_list()
+            with html.Div(v_else=True, style="flex: 1 1 0; min-height: 0"):
+                _input_list()
         with (
             layout.content,
             v3.VContainer(fluid=True, classes="pa-0 fill-height", style="position: relative"),
@@ -375,13 +488,27 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
             add_scene_view(scene, on_click)
             add_legend()
             _popup()
-        if last >= 1:
+        if last >= 1 or inputs:
             layout.footer.clear()
             with layout.footer:
-                _time_bar(len(times))
+                if last >= 1:
+                    with html.Div(v_if="mode !== 'input'", classes="w-100"):
+                        _time_bar(len(times))
+                if inputs:
+                    with html.Div(v_if="mode === 'input'", classes="w-100"):
+                        add_sample_picker(SAMPLE_PANEL_HEIGHT)
         else:
             _remove_footer(layout)
     return layout
+
+
+def _where_defined(sampled: SampledInput, units) -> str:
+    """On which elements an input is defined: the airways, the terminal units, or both."""
+    defined = np.isfinite(sampled.members).any(axis=0)
+    on_units, on_airways = (defined & units).any(), (defined & ~units).any()
+    if on_units and on_airways:
+        return "airways and terminal units"
+    return "terminal units" if on_units else "airways" if on_airways else "no element"
 
 
 def _remove_footer(layout) -> None:
@@ -421,6 +548,63 @@ def _color_by_list() -> None:
                 rounded="lg",
             )
             v3.VListItem(v_if="!group.items.length", title="none yet", disabled=True)
+
+
+def _mode_switch() -> None:
+    """Top of the side panel: the Input/Output mode switch (state ``mode``), for a study with inputs
+    that differ between the samples (``has_inputs``). A click on either word picks its mode, too."""
+    word = (
+        "{{ color: mode === '{mode}' ? '{ink}' : '{muted}', fontWeight: mode === '{mode}' ? 500 : 400, "
+        "cursor: 'pointer', userSelect: 'none' }}"
+    )
+    with html.Div(
+        v_if="has_inputs",
+        classes="d-flex align-center px-4 pt-3",
+        style="gap: 10px",
+        raw_attrs=[f'title="{MODE_TIP}"'],
+    ):
+        html.Span(
+            "Input",
+            classes="text-body-2",
+            style=(word.format(mode="input", ink=INK, muted=MUTED),),
+            click="mode = 'input'",
+        )
+        v3.VSwitch(
+            v_model=("mode",),
+            true_value="output",
+            false_value="input",
+            color="primary",
+            base_color="primary",
+            density="compact",
+            hide_details=True,
+            inset=True,
+            classes="flex-grow-0",
+            raw_attrs=['aria-label="Input/Output mode"'],
+        )
+        html.Span(
+            "Output",
+            classes="text-body-2",
+            style=(word.format(mode="output", ink=INK, muted=MUTED),),
+            click="mode = 'output'",
+        )
+
+
+def _input_list() -> None:
+    """Side panel in the input mode: the inputs that differ between the samples (state input_items)."""
+    with html.Div(classes="d-flex flex-column fill-height"):
+        html.Div("Inputs", classes="text-subtitle-1 font-weight-medium px-4 pt-3 pb-1")
+        with v3.VList(density="compact", nav=True, classes="pt-0", style="overflow-y: auto; flex: 1 1 0"):
+            v3.VListSubheader("Different in every sample")
+            v3.VListItem(
+                v_for="item in input_items",
+                key="item.name",
+                title=("item.name",),
+                subtitle=("item.where",),
+                active=("input_by === item.name",),
+                click="input_by = item.name",
+                color="primary",
+                rounded="lg",
+            )
 
 
 def _time_bar(count: int) -> None:
@@ -494,7 +678,11 @@ def _popup() -> None:
         with html.Div(v_else=True, classes="px-2 pb-3"):
             add_run_chart("pick_chart", CHART_HEIGHT)
             with html.Div(v_if="pick.readout", classes="d-flex align-start px-2 pt-1", style="gap: 16px"):
-                html.Div("{{ pick.readout.time }}", classes="text-body-2 font-weight-medium text-no-wrap")
+                html.Div(
+                    "{{ pick.readout.time }}",
+                    v_if="pick.readout.time",
+                    classes="text-body-2 font-weight-medium text-no-wrap",
+                )
                 with html.Div(v_for="item in pick.readout.items", key="item.label"):
                     html.Div("{{ item.value }}", classes="text-body-2 text-no-wrap")
                     html.Div("{{ item.label }}", classes="text-caption", style=f"color: {MUTED}")

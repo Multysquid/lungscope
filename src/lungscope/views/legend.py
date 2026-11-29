@@ -3,8 +3,8 @@
 Below the bar, a slider chooses the value window: only the elements whose values reach into it
 are drawn, and the parts of the bar outside it are shaded. A switch in the top right corner turns
 the dynamic range on or off: with it the colors span the values drawn now, those of the shown time
-step within the window (see ``LungScene.set_dynamic``), and so do the bar and its ticks; the
-slider keeps the whole range, which the line below it names then.
+step (in the input mode: sample) within the window (see ``LungScene.set_dynamic``), and so do the
+bar and its ticks; the slider keeps the whole range, which the line below it names then.
 """
 
 from trame.widgets import html
@@ -17,6 +17,11 @@ DYNAMIC_TIP = (
     "Dynamic range: the colors span the values shown now, at this time step. "
     "Off: they span the whole range, the same at every time step."
 )
+SAMPLE_DYNAMIC_TIP = (  # for an input in the input mode (the legend's over_samples)
+    "Dynamic range: the colors span the values shown now, in this sample. "
+    "Off: they span the values of all samples, the same in every sample."
+)
+TIP = f"(legend.over_samples ? '{SAMPLE_DYNAMIC_TIP}' : '{DYNAMIC_TIP}')"
 
 # where the value window's ends are on the bar, in % of its width (a block per value: its edges)
 _SPAN = "(legend.range.max - legend.range.min)"
@@ -83,7 +88,7 @@ def add_legend() -> None:
         with html.Div(
             v_if="legend.range",
             style="position: absolute; top: 2px; right: 6px",
-            raw_attrs=[f'aria-label="{DYNAMIC_TIP}"'],
+            raw_attrs=[f':aria-label="{TIP}"'],
         ):
             v3.VSwitch(
                 v_model=("dynamic_range",),
@@ -93,7 +98,7 @@ def add_legend() -> None:
                 hide_details=True,
                 inset=True,
             )
-            v3.VTooltip(activator="parent", text=DYNAMIC_TIP, location="top", max_width=260)
+            v3.VTooltip(activator="parent", text=(TIP,), location="top", max_width=260)
         html.Div(
             "{{ legend.title }}",
             classes="text-subtitle-2 text-center mb-1",
