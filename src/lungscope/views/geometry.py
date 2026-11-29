@@ -6,6 +6,8 @@ there is none) and get a sphere wherever they meet. Terminal units, the elements
 volume (``v0`` in 4C input files, ``v_0`` in result files), become cylinders too: they continue
 the airway they hang on, with its radius (their own ``radius`` is a placeholder zero in 4C's
 input). Their reference volume is not drawn; the lung surface around the tree accounts for it.
+
+``DrawnCells`` lets a drawn piece draw the cells of some elements only, e.g. those in a value window.
 """
 
 from dataclasses import dataclass
@@ -13,6 +15,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pyvista as pv
+from vtkmodules.util.numpy_support import numpy_to_vtkIdTypeArray, vtk_to_numpy
+from vtkmodules.vtkCommonDataModel import vtkCellArray
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -22,6 +26,7 @@ TUBE_SIDES = 24  # sides of the cylinders
 VOLUME_ARRAYS = ("v0", "v_0")  # reference volume of the terminal units: 4C input, 4C result
 GEOMETRY_ARRAYS = ("block_id", "radius", "v0")  # input arrays that decide what gets drawn
 LINE_CELLS = {pv.CellType.LINE, pv.CellType.POLY_LINE}
+CELL_KINDS = ("Verts", "Lines", "Polys", "Strips")  # the cells of a PolyData, in VTK's order
 
 
 def entity_mesh(study: "xr.Dataset") -> pv.UnstructuredGrid:
@@ -150,6 +155,58 @@ def _spheres(
 def surface(data) -> pv.PolyData:
     """Outer surface as PolyData; line elements pass through as lines."""
     return data.extract_surface(pass_pointid=False, pass_cellid=False, algorithm="dataset_surface")
+
+
+class DrawnCells:
+    """The cells of a piece of geometry that is drawn, so that it can draw those of some elements only.
+
+    It takes the piece's ``element_index`` per cell and then clears the piece's cell data: the piece
+    draws a point array, and its cells come and go (``keep``). The points stay as they are, so a
+    point array set on the piece keeps its meaning. Every change sets new cell arrays on the piece
+    and never edits the old ones, which a shallow copy of the piece may share.
+
+    trame-vtk describes no cells of a kind that has none, and nothing of a piece without cells,
+    so the browser keeps what it had: a piece left without cells (``empty``) must be hidden. The
+    pieces drawn have cells of one kind each (lines, dots, or the triangles of smooth shading).
+    """
+
+    def __init__(self, piece: pv.PolyData) -> None:
+        self.piece = piece
+        element = np.asarray(piece.cell_data["element_index"])
+        self._kinds = []  # (kind, offsets, connectivity, element of each cell)
+        first = 0
+        for kind in CELL_KINDS:
+            cells = getattr(piece, f"Get{kind}")()
+            count = cells.GetNumberOfCells()
+            if count:
+                offsets = vtk_to_numpy(cells.GetOffsetsArray()).astype(np.int64)
+                connectivity = vtk_to_numpy(cells.GetConnectivityArray()).astype(np.int64)
+                self._kinds.append((kind, offsets, connectivity, element[first : first + count]))
+            first += count
+        piece.cell_data.clear()
+        self._shown = None  # what is drawn: None for every element
+        self.empty = not self._kinds  # whether no cell is drawn
+
+    def keep(self, shown: np.ndarray | None) -> bool:
+        """Draw the cells of the elements that ``shown`` marks (per element of the mesh), or all of
+        them for None; returns whether that changed what is drawn."""
+        if shown is None and self._shown is None:
+            return False
+        if shown is not None and self._shown is not None and np.array_equal(shown, self._shown):
+            return False
+        self._shown = None if shown is None else np.array(shown, dtype=bool)
+        self.empty = True
+        for kind, offsets, connectivity, element in self._kinds:
+            if shown is not None:
+                keep = self._shown[element]
+                sizes = np.diff(offsets)
+                connectivity = connectivity[np.repeat(keep, sizes)]
+                offsets = np.concatenate([[0], np.cumsum(sizes[keep])])
+            self.empty &= len(offsets) == 1
+            cells = vtkCellArray()
+            cells.SetData(numpy_to_vtkIdTypeArray(offsets, deep=True), numpy_to_vtkIdTypeArray(connectivity, deep=True))
+            getattr(self.piece, f"Set{kind}")(cells)
+        return True
 
 
 @dataclass
