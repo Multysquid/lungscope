@@ -6,7 +6,8 @@ lobe masks.
 
 Public interface
 - ``entity_mesh(study)``: one line cell per entity of a study dataset, with the arrays that are
-  the same in every sample; the mesh the scene draws.
+  the same in every sample, and the mean over the samples of the radius and v0 where they
+  differ; the mesh the scene draws.
 - ``lobe_surface(masks, mesh_from_index)``: the lung from lobe masks (boolean, indexed i, j, k),
   one smoothed surface per lobe, placed by a 4 x 4 matrix per mask (mesh coordinates of a voxel
   centre); None if the masks are empty.
