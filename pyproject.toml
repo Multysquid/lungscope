@@ -37,3 +37,6 @@ Repository = "https://github.com/bgoderbauer/lungscope"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"lungscope.views" = ["serve/*.js"]  # scripts the page loads in the browser

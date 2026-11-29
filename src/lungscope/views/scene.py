@@ -66,6 +66,7 @@ from lungscope.views.picking import (
     remote_view,
 )
 from lungscope.views.rendering import images_only_in_server_rendering
+from lungscope.views.update_order import UpdatesInOrder
 from lungscope.views.updates import changes_only
 
 BACKGROUND = "#fcfcfb"
@@ -409,7 +410,8 @@ def add_scene_view(scene: LungScene, click) -> None:
     before the view handles the events. The page's state needs ``pick_modes`` (["click"] to report
     clicks), ``pick_from``, ``pick_moved`` and ``pick_at``. The server renders images of the view
     only while the view's menu switches it to server rendering (see ``rendering``), and an update
-    sends the browser only what changed (see ``updates``).
+    sends the browser only what changed (see ``updates``). The browser applies the updates one at
+    a time, in the order they were sent (see ``update_order``).
     """
     with html.Div(
         style="width: 100%; height: 100%",
@@ -426,13 +428,16 @@ def add_scene_view(scene: LungScene, click) -> None:
         get_viewer(scene.plotter, server=container.server)
         # disable_auto_switch: while new geometry loads, the browser view would otherwise show the
         # server-rendered image for a moment (other size, other framing) on every time step
-        plotter_ui(
+        view = plotter_ui(
             scene.plotter,
             default_server_rendering=False,
             disable_auto_switch=True,
             picking_modes=("pick_modes",),
             click=(click, "[$event, pick_moved, pick_at]"),
         )
+        with view:
+            # the browser applies each update only after the one sent before it (see update_order)
+            UpdatesInOrder()
         # the hidden server-rendered view would otherwise get a server image on every change
         images_only_in_server_rendering(scene.plotter, container.server)
         # and every change would send the whole scene to every page, besides its changes
