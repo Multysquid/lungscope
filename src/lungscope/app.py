@@ -4,8 +4,9 @@
     lungscope --mesh examples/random_field/lung.vtu     lung viewer for a single mesh file
     lungscope                                           the starter scene
 
-    lungscope --study ... --lobes examples/random_field_large
-        the lung drawn from lobe masks (lobe_*.nii.gz) instead of the illustrative one
+    lungscope --study output/random_field_large/study.json --lobes examples/random_field_large
+        the lung drawn from lobe masks (lobe_*.nii.gz) instead of the illustrative one; this
+        16-generation tree, like any of more than 2,000 elements, is drawn as an overview
     lungscope-fit-lobes examples/random_field_large --mesh examples/random_field_large/lung.vtu
         fit where the lobe masks sit on the mesh and write lobes.json next to them
 
@@ -176,9 +177,10 @@ def build_starter(server) -> SinglePageLayout:
 def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLayout:
     """The lung viewer page for one scene, and the state that links its views.
 
-    State: the coloring (``color_by``), the time step (``time_index``, with ``play`` and
-    ``speed``), the visible parts (``show_units``, ``show_lung``) and the clicked element
-    (``pick_element``, None while the popup is closed). Each change redraws the views it
+    State: the coloring (``color_by``), whether a quantity's colors span the shown time step's
+    values or all steps' (``color_range``: "step" or "all"), the time step (``time_index``, with
+    ``play`` and ``speed``), the visible parts (``show_units``, ``show_lung``) and the clicked
+    element (``pick_element``, None while the popup is closed). Each change redraws the views it
     concerns.
     """
     state = server.state
@@ -192,6 +194,7 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     state.speed = DEFAULT_SPEED
     state.color_groups = scene.groups
     state.color_by = scene.color_by
+    state.color_range = "step" if scene.range_per_step else "all"
     state.legend = scene.legend
     state.has_units = state.show_units = scene.has_units
     state.has_lung = state.show_lung = scene.has_lung
@@ -201,14 +204,15 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     state.pick_modes = ["click"] if charted else []
     state.pick_from = [0, 0]  # where the pointer went down in the 3D view
     state.pick_moved = False  # whether it moved from there before it came up (a drag)
+    state.pick_at = None  # where it came up: [x, y, width, height, ratio] in the view (see add_scene_view)
     popup = {"key": None, "chart": None}  # the chart shown: for which element and quantity
 
     @server.trigger("click_element")
-    def on_click(event=None, moved=False, *_) -> None:
+    def on_click(event=None, moved=False, at=None, *_) -> None:
         """A click in the 3D view that ended no drag: show the element under it in the popup."""
         if moved:
             return
-        element = scene.element_at(event)
+        element = scene.element_at(event, at)
         if element is not None:
             state.pick_element = element
 
@@ -253,6 +257,12 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
             scene.update_view()
             update_popup()
 
+    @state.change("color_range")
+    def on_color_range(color_range, **_):
+        state.legend = scene.set_range_per_step(color_range != "all")
+        if scene.changes_over_time:
+            scene.update_view()
+
     @state.change("show_lung")
     def on_show_lung(show_lung, **_):
         scene.set_lung_visible(show_lung)
@@ -267,6 +277,8 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     def on_time_index(time_index, **_):
         scene.paint(time_index)
         if scene.changes_over_time:
+            if scene.range_per_step:
+                state.legend = scene.legend  # the step's range
             scene.update_view()
         if state.pick_element is not None:
             update_popup()

@@ -10,9 +10,13 @@ Public interface
 - ``lobe_surface(masks, mesh_from_index)``: the lung from lobe masks (boolean, indexed i, j, k),
   one smoothed surface per lobe, placed by a 4 x 4 matrix per mask (mesh coordinates of a voxel
   centre); None if the masks are empty.
-- ``LungScene(mesh, times=None, quantities=(), lung=None)``: the 3D scene: airway and
-  terminal-unit tubes, joint spheres, and the translucent lung with its lobes around them:
+- ``LungScene(mesh, times=None, quantities=(), lung=None, overview=None)``: the 3D scene: airway
+  and terminal-unit tubes, joint spheres, and the translucent lung with its lobes around them:
   ``lung`` (e.g. from ``lobe_surface``), or else an illustrative lung fitted around the tree.
+  A tree of more than 2,000 elements is drawn as an overview instead: tubes for the 1,024
+  thickest airways, lines for the other airways and dots for the terminal units (``overview``
+  True or False decides for any tree). The camera starts in front, framed on all that is drawn;
+  on an overview, on the tree without the lung.
   - What it shows: ``mesh``, ``times`` (output times in s), ``units`` (which elements are
     terminal units), ``charted`` (the quantities with every run's values, by name),
     ``has_units`` and ``has_lung``.
@@ -20,13 +24,15 @@ Public interface
     by one of them and returns its legend; ``color_by`` and ``legend`` are the current ones;
     ``changes_over_time`` tells whether the coloring follows the time step.
   - ``paint(step)`` draws a time step; ``set_units_visible`` and ``set_lung_visible`` toggle
-    parts; ``element_at(event)`` tells which element a click hits.
+    parts; ``element_at(event, at)`` tells which element a click hits (``at``: where the
+    pointer was in the view). The overview's lines and dots are picked within a few pixels.
   - ``update_view()`` sends the changes to the browser; call it after ``show``, ``paint`` or a
     visibility change. The server renders an image of the view only in server rendering, and a
     page that opens gets the whole scene.
 - ``add_scene_view(scene, click)``: the scene's view in the page, rendered in the browser
-  (server rendering from the view's menu); ``click(event, moved)``.
-- ``add_legend()``: the legend of the coloring (state variable ``legend``).
+  (server rendering from the view's menu); ``click(event, moved, at)``.
+- ``add_legend()``: the legend of the coloring (state variable ``legend``); on an overview it
+  notes what is drawn as lines and dots.
 - ``run_chart(times, runs, label, unit, revision)``: the plot of one element's runs over time;
   a ``RunChart`` with ``figure`` (a Plotly figure as plain data, without a time marker),
   ``times`` and ``readouts`` (one per time step), or None if no run has a value.
@@ -35,10 +41,12 @@ Public interface
 - ``add_run_chart(state_name, height)``: the plot's widget.
 - ``add_demo_view()``: the starter scene, which needs no simulation files.
 
-Modules: ``geometry`` (tubes, spheres, nodes), ``lung_shape`` (the lung with its lobes, from
-masks or illustrative), ``coloring`` ("Color by" choices, legends, quantities over time),
-``picking`` (what a click hits), ``rendering`` (server images only in server rendering),
-``updates`` (an update sends only what changed), ``scene``, ``legend``, ``run_chart`` and ``demo``.
+Modules: ``geometry`` (tubes, spheres, nodes), ``overview`` (the overview of a large tree),
+``lung_shape`` (the lung with its lobes, from masks or illustrative), ``coloring`` ("Color by"
+choices, legends, quantities over time), ``picking`` (what a click hits: the drawn cells, or on
+an overview what is drawn within a few pixels), ``rendering`` (server images only in server
+rendering), ``updates`` (an update sends only what changed), ``scene``, ``legend``, ``run_chart``
+and ``demo``.
 """
 
 from lungscope.views.demo import add_demo_view

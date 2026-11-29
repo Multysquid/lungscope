@@ -11,15 +11,23 @@ import numpy as np
 import pytest
 import pyvista as pv
 import xarray as xr
+from conftest import binary_tree
 from trame.app import get_server
 
 from lungscope.analysis import time_quantities
 from lungscope.app import build_starter, build_viewer, main
 from lungscope.views import LungScene, entity_mesh, figure_at, run_chart
-from lungscope.views.coloring import FIELD_ARRAY, end_field_values
+from lungscope.views.coloring import (
+    FIELD_ARRAY,
+    end_field_values,
+    field_legend,
+    field_range,
+)
+from lungscope.views.picking import ViewPoint
 
 THROUGH_AIRWAY_1 = {"mode": "local", "ray": [[2.5, -50, -12.5], [2.5, 50, -12.5]]}  # (0,0,-10)-(5,0,-15)
 THROUGH_UNIT_3 = {"mode": "local", "ray": [[6.5, -50, -16.5], [6.5, 50, -16.5]]}  # (5,0,-15)-(7,0,-17)
+VIEW = (800.0, 600.0)  # CSS pixels: the 3D view of the page in these tests
 
 
 def tiny_study() -> xr.Dataset:
@@ -55,6 +63,39 @@ def tiny_study() -> xr.Dataset:
     return study
 
 
+def tree_study(depth: int = 11, unit_length: float | None = None) -> xr.Dataset:
+    """2 runs x 3 times on binary_tree(depth), like tiny_study; depth 11 gives 3,071 elements.
+
+    ``unit_length`` makes the terminal units that long, on in the direction of their airway: those
+    of binary_tree are short and sit in the joint spheres of the thicker deepest airways.
+    """
+    mesh = binary_tree(depth)
+    ends = np.asarray(mesh.points)[np.asarray(mesh.cell_connectivity).reshape(-1, 2)]
+    if unit_length is not None:
+        units = np.asarray(mesh.cell_data["v0"]) > 0
+        along = ends[units, 1] - ends[units, 0]
+        ends[units, 1] = ends[units, 0] + unit_length * along / np.linalg.norm(along, axis=1)[:, None]
+    count = mesh.n_cells
+    p_1 = 100 + np.random.default_rng(0).normal(0, 0.01, (2, 3, count))
+    dims = ("realization", "time", "entity")
+    v0 = np.asarray(mesh.cell_data["v0"])
+    study = xr.Dataset(
+        {"p_1": (dims, p_1), "p_2": (dims, p_1 - 0.1)},
+        coords={
+            "realization": [0, 1],
+            "time": [0.1, 0.2, 0.3],
+            "entity": np.arange(count),
+            "endpoints": (("entity", "end", "xyz"), ends),
+            "block_id": ("entity", np.where(v0 > 0, 2, 1)),
+            "generation": ("entity", np.asarray(mesh.cell_data["generation"])),
+            "radius": ("entity", np.asarray(mesh.cell_data["radius"])),
+            "v0": ("entity", v0),
+        },
+    )
+    study["p_1"].attrs["units"] = study["p_2"].attrs["units"] = "Pa"
+    return study
+
+
 def viewer(name: str, started: bool = True):
     """The viewer page of tiny_study on its own server, and its scene."""
     server = get_server(name, client_type="vue3")
@@ -72,10 +113,21 @@ def send(state, **changes):
     state.flush()
 
 
-def click(server, event, moved=False):
+def click(server, event, moved=False, at=None):
     """A click in the 3D view, as the view reports it."""
-    server.controller.trigger_fn("click_element")(event, moved)
+    server.controller.trigger_fn("click_element")(event, moved, at)
     server.state.flush()
+
+
+def pointing_at(scene, point) -> tuple[dict, list]:
+    """A click of the browser's view (VIEW large) with the pointer over a point of the scene: the event
+    with its line of sight from the scene's camera, as where the browser drew something, and where the
+    pointer was."""
+    scene.plotter.renderer.ResetCameraClippingRange()
+    view = ViewPoint.of(scene.plotter.camera, 0.0, 0.0, *VIEW)
+    x, y = view.to_screen(point)[0]
+    near, far = view.moved(x, y).sight()
+    return {"mode": "local", "ray": [near.tolist(), far.tolist()]}, [x, y, *VIEW, 1]
 
 
 def drawn(scene) -> list[np.ndarray]:
@@ -106,6 +158,10 @@ def test_viewer_page():
     assert "vtk-remote-local-view" in page  # the 3D view
     view_id = re.search(r'viewId="([^"]+)"', page).group(1)
     assert view_id in state  # its state lives on this page's server, not on trame's default one
+    assert "pick_at = (box =>" in page and "[$event, pick_moved, pick_at]" in page  # where a click was
+    assert "$event.view.devicePixelRatio" in page  # in device pixels, which the browser view draws in
+    assert state.pick_at is None
+    assert "legend.note" in page and "note" not in state.legend  # only an overview's legend has a note
 
 
 def test_viewer_page_for_a_mesh_has_no_time_bar_and_no_picking():
@@ -192,6 +248,142 @@ def test_time_step_recolors_and_switches_hide():
     assert scene.has_lung
     send(state, show_lung=False)
     assert not scene.lung_actor.GetVisibility()
+
+
+def test_the_color_range_follows_the_time_step_or_spans_all_steps():
+    server, scene, layout = viewer("test_color_range")
+    state = server.state
+    assert 'v-model="color_range"' in layout.html and "legend.over_time" in layout.html
+    assert state.color_range == "step" and "over_time" not in state.legend  # generation: no choice of range
+    send(state, color_by="pressure (mean)")
+    field = scene.fields["pressure (mean)"]
+    assert state.legend == field_legend(field, 0) and state.legend["over_time"]
+
+    def table_range() -> list:
+        return [actor.mapper.lookup_table.scalar_range for actor, *_ in scene._painted]
+
+    assert table_range() == [field_range(field, 0)] * len(scene._painted)
+    send(state, time_index=2)
+    assert state.legend == field_legend(field, 2)  # the range of step 2
+    assert table_range() == [field_range(field, 2)] * len(scene._painted)
+
+    send(state, color_range="all")
+    assert state.legend == field_legend(field) and table_range() == [field_range(field)] * len(scene._painted)
+    send(state, time_index=1)
+    assert state.legend == field_legend(field)  # the same at every step
+    assert table_range() == [field_range(field)] * len(scene._painted)
+    send(state, color_by="radius", color_range="step")
+    assert state.legend["title"] == "radius"  # a coloring constant over time keeps its range
+
+
+def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
+    assert viewer("test_large_small", started=False)[1].overview is None  # tiny_study is drawn whole
+    server = get_server("test_large", client_type="vue3")
+    study = tree_study()
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    build_viewer(server, scene, "tree (2 samples)")
+    server.state.ready()
+    state = server.state
+    assert scene.overview is not None
+    assert state.legend["note"] == "Airways of radius under 0.06884 are drawn as lines, terminal units as dots."
+    actors = list(scene.plotter.renderer.actors.values())
+    assert len(actors) == 4  # tubes, lines, dots and the lung
+    send(state, color_by="pressure (mean)")
+    send(state, time_index=2)
+    for got, (_, _, element, position) in zip(drawn(scene), scene._painted, strict=True):
+        np.testing.assert_allclose(got, end_field_values(scene.fields["pressure (mean)"], 2, element, position))
+    send(state, color_by="radius")
+    assert state.legend["title"] == "radius"
+    assert all(a is b for a, b in zip(scene.plotter.renderer.actors.values(), actors, strict=True))
+    event, at = pointing_at(scene, [0.0, 0.0, -5.0])  # binary_tree's trachea: (0,0,0)-(0,0,-10), radius 1
+    click(server, event, at=at)
+    assert state.pick["title"] == "Airway 0 · generation 0"
+    assert scene.element_at(event) == 0  # without where the pointer was: where the event's line of sight runs
+    send(state, show_units=False)
+    assert not any(actor.GetVisibility() for actor in scene._actors["units"])
+
+
+def test_a_click_beside_everything_drawn_picks_the_dot_under_the_pointer():
+    # A click where the browser drew nothing comes without an event: the line of sight runs through where
+    # the pointer was, from the server's camera, and a 2-px dot is under the pointer.
+    server = get_server("test_large_click", client_type="vue3")
+    study = tree_study(unit_length=3.0)
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    build_viewer(server, scene, "tree (2 samples)")
+    server.state.ready()
+    state = server.state
+    inner, tip = study["endpoints"].values[2047]  # the first terminal unit, on airway 1023
+    out = (tip - inner) / np.linalg.norm(tip - inner)
+    # The browser's camera, zoomed in from beyond the unit's tip. The server's camera follows it, set
+    # the way trame-vtk sets it (VTK's setters, which leave the clipping range as it was).
+    camera = scene.plotter.camera
+    camera.SetPosition(*(tip + 10 * out))
+    camera.SetFocalPoint(*tip)
+    camera.SetViewUp(*np.cross(out, np.eye(3)[np.argmin(np.abs(out))]))
+    middle = [400.0, 300.0, *VIEW]  # the middle of the view
+    click(server, None, at=middle)
+    assert state.pick["title"] == "Terminal unit 2047"
+    send(state, pick=None, pick_element=None)
+    # 0.75 CSS px right of and below the dot, the pointer is on a pixel the dot covers; on a screen of 2
+    # device pixels per CSS pixel the dot is half as wide and leaves that pixel to the airway behind it.
+    # Where the browser drew something, its event's line of sight runs through the pointer itself, not
+    # through the centre of the pixel it is on: where the pointer was decides.
+    beside = [400.75, 300.75, *VIEW]
+    near, far = ViewPoint.of(camera, *beside).sight()
+    for event in (None, {"mode": "local", "ray": [near.tolist(), far.tolist()]}):
+        for ratio, title in ((1, "Terminal unit 2047"), (2, "Airway 1023 · generation 10")):
+            click(server, event, at=[*beside, ratio])
+            assert state.pick["title"] == title
+            send(state, pick=None, pick_element=None)
+    send(state, show_units=False)
+    click(server, None, at=middle)  # the hidden dot cannot be picked: the airway behind it, which it hangs on
+    assert state.pick["title"] == "Airway 1023 · generation 10"
+    send(state, pick=None, pick_element=None)
+    click(server, None)  # where the click was is not known
+    assert state.pick is None
+
+    server, _, _ = viewer("test_small_click")  # tiny_study: a click on nothing picks nothing, as before
+    click(server, None, at=middle)
+    assert server.state.pick is None
+
+
+def test_a_large_tree_is_picked_alike_in_server_rendering():
+    # The server-rendered view reports the clicked pixel of the server's image (from the bottom left), and
+    # the line of sight comes from the server's camera; it must pick what the browser view picks there.
+    server = get_server("test_large_remote", client_type="vue3")
+    study = tree_study()
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    build_viewer(server, scene, "tree (2 samples)")
+    server.state.ready()
+    state, overview = server.state, scene.overview
+    renderer, (width, height) = scene.plotter.renderer, scene.plotter.render_window.GetSize()
+
+    def remote(point, offset=(0.0, 0.0)) -> tuple:
+        """A click of the server-rendered view near a point, and where it was in the page."""
+        renderer.SetWorldPoint(*point, 1.0)
+        renderer.WorldToDisplay()
+        x, y = np.asarray(renderer.GetDisplayPoint()[:2]) + offset
+        return {"mode": "remote", "position": {"x": x, "y": y}, "size": [width, height]}, [x, height - y, width, height]
+
+    event, at = remote([0.0, 0.0, -5.0])
+    click(server, event, at=at)
+    assert state.pick["title"] == "Airway 0 · generation 0"
+    rng = np.random.default_rng(0)
+    lines = 0.5 * (overview.lines.mesh.points[0::2] + overview.lines.mesh.points[1::2])
+    dots = overview.dots.mesh.points
+    targets = [[0.0, 0.0, -5.0], *lines[rng.choice(len(lines), 20)], *dots[rng.choice(len(dots), 20)]]
+    kinds = set()
+    for show_units in (True, False):
+        send(state, show_units=show_units)
+        for target in targets:  # each drawn within 3 px of the click, so something is picked while it shows
+            event, at = remote(target, rng.uniform(-2.0, 2.0, 2))
+            element = scene.element_at(event, at)
+            assert element == scene.element_at(None, at) == scene.element_at(event)  # the event alone tells it too
+            assert element is not None or not show_units
+            if element is not None:
+                kinds.add("dot" if scene.units[element] else "tube" if overview.is_tube[element] else "line")
+                assert show_units or not scene.units[element]  # hidden terminal units are never picked
+    assert kinds == {"tube", "line", "dot"}
 
 
 def test_playback_runs_to_the_last_step_and_stops():

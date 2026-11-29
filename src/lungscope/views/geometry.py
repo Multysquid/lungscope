@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     import xarray as xr
 
 SPHERE_SCALE = 1.3  # joint sphere radius relative to the thickest cylinder at a point
+TUBE_SIDES = 24  # sides of the cylinders
 VOLUME_ARRAYS = ("v0", "v_0")  # reference volume of the terminal units: 4C input, 4C result
 GEOMETRY_ARRAYS = ("block_id", "radius", "v0")  # input arrays that decide what gets drawn
 LINE_CELLS = {pv.CellType.LINE, pv.CellType.POLY_LINE}
@@ -90,7 +91,7 @@ class Geometry:
     units: pv.PolyData | None  # one cylinder per terminal unit
 
 
-def build_geometry(mesh: pv.UnstructuredGrid, n_sides: int = 24) -> Geometry:
+def build_geometry(mesh: pv.UnstructuredGrid, n_sides: int = TUBE_SIDES) -> Geometry:
     """Cylinders for the airways and the terminal units, spheres where airways meet.
 
     A joint sphere belongs to the thickest element at its point and is SPHERE_SCALE x its radius.
@@ -132,10 +133,14 @@ def _cylinders(lines: pv.UnstructuredGrid, radii: np.ndarray, n_sides: int) -> p
     return tubes
 
 
-def _spheres(centres: np.ndarray, radii: np.ndarray, elements: np.ndarray) -> pv.PolyData:
+def _spheres(
+    centres: np.ndarray, radii: np.ndarray, elements: np.ndarray, resolution: tuple[int, int] = (24, 16)
+) -> pv.PolyData:
+    """A sphere per centre, made of ``resolution`` (theta, phi) points around and from pole to pole."""
     cloud = pv.PolyData(np.asarray(centres, dtype=float))
     cloud["scale"] = np.asarray(radii, dtype=float)
-    template = pv.Sphere(radius=1.0, theta_resolution=24, phi_resolution=16)
+    theta, phi = resolution
+    template = pv.Sphere(radius=1.0, theta_resolution=theta, phi_resolution=phi)
     spheres = cloud.glyph(geom=template, scale="scale", orient=False)
     spheres.clear_data()
     spheres.cell_data["element_index"] = np.repeat(np.asarray(elements), template.n_cells)

@@ -4,13 +4,21 @@ from trame.widgets import html
 from trame.widgets import vuetify3 as v3
 
 INK = "#52514e"
+MUTED = "#898781"
+RANGE_CHOICES = (  # state color_range: value, button label, tooltip
+    ("step", "this step", "The colors span this time step's values: how they differ across the tree now."),
+    ("all", "all steps", "The colors span the values of all time steps: a color means the same value at every step."),
+)
 
 
 def add_legend() -> None:
     """The legend in state variable ``legend`` (from ``LungScene.show``); hidden while it is None.
 
     A gradient or one block per value, with ticks, and a swatch for each listed item, such as
-    the gray of elements for which the coloring is not defined.
+    the gray of elements for which the coloring is not defined. The legend of a quantity over time
+    (``over_time``) offers whether its colors span the shown time step's values or those of all
+    steps (state variable ``color_range``: "step" or "all"). Last the legend's ``note``, if it has
+    one, such as what the overview of a large tree draws as lines and dots.
     """
     tick_style = (
         "{ position: 'absolute', left: tick.pos + '%', top: 0, "
@@ -50,3 +58,21 @@ def add_legend() -> None:
         ):
             html.Span(style=(swatch_style,))
             html.Span("{{ item.label }}")
+        with html.Div(
+            v_if="legend.over_time",
+            classes="d-flex align-center text-caption mt-1",
+            style=f"gap: 8px; color: {MUTED}",
+        ):
+            html.Span("Color range")
+            with v3.VBtnToggle(
+                v_model=("color_range",),
+                mandatory=True,
+                density="compact",
+                variant="outlined",
+                divided=True,
+                color="primary",
+                style="height: 24px",
+            ):
+                for value, label, hint in RANGE_CHOICES:
+                    v3.VBtn(label, value=value, size="x-small", classes="text-none", raw_attrs=[f'title="{hint}"'])
+        html.Div("{{ legend.note }}", v_if="legend.note", classes="text-caption mt-1", style=f"color: {MUTED}")

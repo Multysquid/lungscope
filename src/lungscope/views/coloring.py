@@ -22,6 +22,10 @@ DIVERGING_COLORMAP = "coolwarm"  # blue - neutral gray - red, for values on both
 UNCERTAINTY_COLORMAP = "lungscope_uncertainty"
 UNCERTAINTY_RAMP = ("Oranges", 0.25, 1.0)
 MAX_CLASSES = 8  # integer arrays spanning at most this many values get one color per value
+# A field's color range spans the values between these quantiles, so that a few extreme elements
+# do not wash out the colors of all others; values beyond take the end colors.
+RANGE_QUANTILES = (0.01, 0.99)
+LOG_SPAN = 100.0  # values of both signs whose sizes span this factor or more are drawn on a log scale
 INTERNAL_ARRAYS = {"element_index", "tube_radius", "Normals", "vtkOriginalCellIds", "vtkOriginalPointIds"}
 FIELD_ARRAY = "value"  # point array of the geometry that holds a field's values for one time step
 
@@ -145,6 +149,32 @@ class Part:
     kwargs: dict
 
 
+def lookup(spec: ColorSpec) -> dict:
+    """How a coloring with values maps them to colors, as ``add_mesh`` keyword arguments.
+
+    Integer classes get one color each, centered on their value; other values run through
+    COLORMAP over their range (lo, hi), or over (lo, lo + 1) if no element has a value.
+    """
+    if spec.n_classes:
+        clim = (spec.lo - 0.5, spec.lo + spec.n_classes - 0.5)
+        return {"cmap": spec.class_colors, "n_colors": spec.n_classes, "clim": clim}
+    return {"cmap": COLORMAP, "clim": (spec.lo, spec.hi if spec.hi > spec.lo else spec.lo + 1.0)}
+
+
+def lookup_table(cmap, clim: tuple[float, float], n_colors: int = 256) -> pv.LookupTable:
+    """The lookup table that ``add_mesh`` makes of ``cmap``, ``n_colors`` and ``clim``; NaN is gray.
+
+    For geometry that keeps its actors while the coloring changes: ``lookup_table(**lookup(spec))``
+    colors as ``color_parts`` does, ``field_lookup(field)`` as ``field_style`` does.
+    """
+    return pv.LookupTable(cmap, n_values=n_colors, scalar_range=clim, nan_color=NOT_DEFINED_COLOR)
+
+
+def point_values(spec: ColorSpec, element: np.ndarray) -> np.ndarray:
+    """A coloring's values at points given by their element, as a new array; NaN where it is not defined."""
+    return np.where(spec.undefined, np.nan, spec.values)[element]
+
+
 def color_parts(spec: ColorSpec, geometry: pv.PolyData | None) -> list[Part]:
     """Split a piece of geometry into a colored part and a gray (not defined) part."""
     style = {"smooth_shading": True, "show_scalar_bar": False}
@@ -158,12 +188,7 @@ def color_parts(spec: ColorSpec, geometry: pv.PolyData | None) -> list[Part]:
     if shown.any():
         part = surface(geometry.extract_cells(np.flatnonzero(shown)))
         part_values = spec.values[np.asarray(part.cell_data["element_index"])]
-        if spec.n_classes:
-            clim = (spec.lo - 0.5, spec.lo + spec.n_classes - 0.5)
-            kwargs = {"cmap": spec.class_colors, "n_colors": spec.n_classes, "clim": clim}
-        else:
-            kwargs = {"cmap": COLORMAP, "clim": (spec.lo, spec.hi)}
-        parts.append(Part(part, {**style, "scalars": part_values, "preference": "cell", **kwargs}))
+        parts.append(Part(part, {**style, "scalars": part_values, "preference": "cell", **lookup(spec)}))
     if not shown.all():
         rest = surface(geometry.extract_cells(np.flatnonzero(~shown)))
         parts.append(Part(rest, {**style, "color": NOT_DEFINED_COLOR}))
@@ -200,17 +225,26 @@ class EndField:
     to the value at its last end, so it is continuous through the joints. A terminal unit shows
     the value at its first end, its entrance, over its whole length: its last end is not further
     down the tree but on the far side of its alveolar volume, where a boundary pressure acts.
-    The color range is the same for all steps.
     A quantity of a whole element (like the pressure drop across it) has start == end, so every
     element gets one color. NaN means "not defined for this element" and is drawn gray.
+
+    The colors span either the range of all time steps (``lo``, ``hi``), the same at every step,
+    or that of the shown step (``step_lo``, ``step_hi``), which shows how the values differ
+    across the tree at that step even where they change much more over time, as a pressure does
+    over a breath. On a log scale (``log_from``, see ``scaled``) the colors follow the size of a
+    value rather than the value itself.
     """
 
     title: str
     start: np.ndarray  # (time, element): value at each element's first end
     end: np.ndarray  # (time, element): value at its last end
-    lo: float
+    lo: float  # color range over all time steps
     hi: float
     cmap: str = COLORMAP
+    step_lo: np.ndarray | None = None  # (time,): color range of each time step; None: lo, hi at every step
+    step_hi: np.ndarray | None = None
+    log_from: float | None = None  # a symmetric log scale, linear within ±log_from; None: a linear scale
+    unit: str = ""
 
 
 def element_positions(
@@ -232,33 +266,133 @@ def element_positions(
 
 
 def end_field_values(field: EndField, step: int, element: np.ndarray, position: np.ndarray) -> np.ndarray:
-    """A field's values at points given by element and position, for one time step."""
+    """A field's values at points given by element and position, for one time step.
+
+    They run linearly from the value at the element's first end to the value at its last end,
+    and are exactly these values at positions 0 and 1; NaN where either end has no value.
+    """
     start, end = field.start[step, element], field.end[step, element]
-    return start + position * (end - start)
+    return (1.0 - position) * start + position * end
 
 
-def _field_range(field: EndField) -> tuple[float, float]:
-    return field.lo, field.hi if field.hi > field.lo else field.lo + 1.0
+def log_scale_from(sizes: np.ndarray) -> float | None:
+    """Where a symmetric log scale for values of these sizes (absolute values) turns linear.
+
+    A power of ten at or below the smallest 5 % of the non-zero sizes, if the largest 1 % are
+    LOG_SPAN times larger or more: on a linear scale most values would then share the color of
+    zero. None if a linear scale shows them well enough.
+    """
+    sizes = np.asarray(sizes, dtype=float)
+    sizes = sizes[np.isfinite(sizes) & (sizes > 0)]
+    if sizes.size == 0:
+        return None
+    small, large = np.quantile(sizes, [0.05, 0.99])
+    if large < LOG_SPAN * small:
+        return None
+    return float(10.0 ** np.floor(np.log10(small)))
 
 
-def field_style(field: EndField) -> dict:
-    """``add_mesh`` keyword arguments for geometry colored by a field (point array FIELD_ARRAY)."""
+def scaled(field: EndField, values) -> np.ndarray:
+    """Values as a field's lookup table takes them: unchanged on a linear scale.
+
+    On a log scale sign(v) · log10(1 + |v| / log_from): nearly linear within ±log_from, and one
+    more for every tenfold size beyond, on both sides of zero.
+    """
+    values = np.asarray(values, dtype=float)
+    if field.log_from is None:
+        return values
+    return np.sign(values) * np.log10(1.0 + np.abs(values) / field.log_from)
+
+
+def field_range(field: EndField, step: int | None = None) -> tuple[float, float]:
+    """A field's color range in its own values: that of time step ``step``, or of all steps (None).
+
+    A step without values takes the range of all steps; a range without width is widened by one,
+    around zero for a range centered on zero.
+    """
+    lo, hi = field.lo, field.hi
+    if step is not None and field.step_lo is not None:
+        step_lo, step_hi = float(field.step_lo[step]), float(field.step_hi[step])
+        if np.isfinite(step_lo) and np.isfinite(step_hi):
+            lo, hi = step_lo, step_hi
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        lo = hi = 0.0
+    if hi > lo:
+        return float(lo), float(hi)
+    return (lo - 1.0, hi + 1.0) if lo == -hi else (float(lo), lo + 1.0)
+
+
+def drawn_values(field: EndField, step: int, element: np.ndarray, position: np.ndarray) -> np.ndarray:
+    """What the geometry draws of a field at one time step: ``end_field_values``, ``scaled``."""
+    return scaled(field, end_field_values(field, step, element, position))
+
+
+def _drawn_range(field: EndField, step: int | None) -> tuple[float, float]:
+    lo, hi = scaled(field, field_range(field, step))
+    return float(lo), float(hi)
+
+
+def field_style(field: EndField, step: int | None = None) -> dict:
+    """``add_mesh`` keyword arguments for geometry colored by a field (point array FIELD_ARRAY).
+
+    The colors span the range of time step ``step``, or that of all steps (None).
+    """
     return {
         "scalars": FIELD_ARRAY,
         "preference": "point",
         "cmap": field.cmap,
-        "clim": _field_range(field),
+        "clim": _drawn_range(field, step),
         "nan_color": NOT_DEFINED_COLOR,
         "smooth_shading": True,
         "show_scalar_bar": False,
     }
 
 
-def field_legend(field: EndField) -> dict | None:
-    """Legend of a field: a gradient over its fixed range with ticks, and gray for no values."""
-    lo, hi = _field_range(field)
+def field_lookup(field: EndField, step: int | None = None) -> pv.LookupTable:
+    """The lookup table of a field: its colormap over its range, gray for NaN (as field_style)."""
+    return lookup_table(field.cmap, _drawn_range(field, step))
+
+
+def log_ticks(log_from: float, lo: float, hi: float, per_side: int = 3) -> list[dict]:
+    """Ticks of a symmetric log scale over [lo, hi] (see ``scaled``), positions in % of the bar.
+
+    Zero and the powers of ten above ``log_from``, at most ``per_side`` on each side (every other
+    power, from the largest down, where more would fit); the ends of the range where no power fits.
+    """
+
+    def at(value: float) -> float:
+        return float(np.sign(value) * np.log10(1.0 + abs(value) / log_from))
+
+    top = max(abs(lo), abs(hi))
+    first = round(float(np.log10(log_from))) + 1
+    last = int(np.floor(np.log10(top) + 1e-9)) if top > 0 else first - 1
+    exponents = list(range(first, last + 1))
+    while len(exponents) > per_side:
+        exponents = exponents[::-2][::-1]
+    powers = [10.0**k for k in exponents]
+    values = [v for v in (*(-p for p in reversed(powers)), 0.0, *powers) if lo <= v <= hi]
+    if len(values) < 2:
+        values = [lo, 0.0, hi] if lo < 0 < hi else [lo, hi]
+    a, b = at(lo), at(hi)
+    return [{"pos": 100 * (at(v) - a) / (b - a), "label": _fmt(v)} for v in values]
+
+
+def field_legend(field: EndField, step: int | None = None) -> dict | None:
+    """Legend of a field: a gradient over its range, that of ``step`` or of all steps (None).
+
+    With ticks, and gray for no values; on a log scale ticks at powers of ten and a ``note`` on
+    the scale. ``over_time`` marks the legend of a field, whose range can follow the time step.
+    """
+    lo, hi = field_range(field, step)
     undefined = np.isnan(field.start).all(axis=0) & np.isnan(field.end).all(axis=0)
-    return color_legend(ColorSpec(field.title, np.zeros(len(undefined)), undefined, lo, hi), field.cmap)
+    legend = color_legend(ColorSpec(field.title, np.zeros(len(undefined)), undefined, lo, hi), field.cmap)
+    if field.log_from is not None:
+        if legend["ticks"]:
+            legend["ticks"] = log_ticks(field.log_from, lo, hi)
+        unit = f" {field.unit}" if field.unit else ""
+        legend["note"] = f"Logarithmic scale, linear within ±{_fmt(field.log_from)}{unit}."
+    legend["over_time"] = True
+    return legend
 
 
 def _cell_ends(mesh: pv.UnstructuredGrid) -> np.ndarray:
