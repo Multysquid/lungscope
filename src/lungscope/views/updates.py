@@ -23,6 +23,15 @@ on every "Color by", time step and switch:
   in a version that keeps the exported cells while their cell array is unchanged.
 
 The browser gets the same scene descriptions as before; arrays are still sent once, by hash.
+
+``changes_only`` also makes trame-vtk describe an actor whole when it is shown again. trame-vtk
+describes no mapper or property of a hidden actor, and otherwise only the properties of an actor
+and its parts that changed since it last described them (``cache_properties``, which keeps them
+in ``PROP_CACHE``). A page that opened while an actor was hidden was never told them, so when the
+actor is shown, the browser makes its mapper, lookup table and property with vtk.js's defaults:
+the translucent lung turns opaque and white and hides the airways, until the page is reloaded.
+So after each description of the scene, what trame-vtk described of the hidden actors is
+forgotten (``remove_from_cache``).
 """
 
 import time
@@ -30,6 +39,7 @@ import time
 import pyvista as pv
 from trame_pyvista.ui import get_viewer
 from trame_vtk.modules.vtk.serializers import registry
+from trame_vtk.modules.vtk.serializers.cache import remove_from_cache
 from trame_vtk.modules.vtk.serializers.helpers import (
     extract_required_fields,
     get_array_description,
@@ -81,6 +91,7 @@ def _publish_changes_only(view: VtkRemoteLocalView, loading: list[float]) -> Non
             view.server.state[key] = view._helper.scene(
                 window, new_state=True, widgets=widgets, orientation_axis=orientation_axis
             )
+        _forget_hidden_actors(window)
 
     view.update_geometry = update_geometry  # update() and set_widgets() call it through the instance
 
@@ -96,6 +107,7 @@ def _full_scene_at_page_open(server, views: list[VtkRemoteLocalView], loading: l
                 window, key = _window_and_key(view)
                 # state.initial (below) takes this without pushing it to the pages already open
                 server.state[key] = view._helper.scene(window, new_state=True, widgets=view.get_widgets())
+                _forget_hidden_actors(window)
         return get_server_state()
 
     def page_mounted(**_):
@@ -104,6 +116,33 @@ def _full_scene_at_page_open(server, views: list[VtkRemoteLocalView], loading: l
 
     server.get_server_state = get_server_state_with_scenes
     server.controller.on_client_connected.add(page_mounted)
+
+
+# ------------------------------------------------------------------ actors shown again
+
+
+def _forget_hidden_actors(window) -> None:
+    """Make trame-vtk forget what it described of ``window``'s hidden actors (see above).
+
+    It describes such an actor and its parts whole once the actor is shown again. Call it after
+    a description of the scene: the description that hides an actor needs what trame-vtk knew of
+    it, to tell the browser that the actor's visibility changed.
+    """
+    renderers = window.GetRenderers()
+    for i in range(renderers.GetNumberOfItems()):
+        props = renderers.GetItemAsObject(i).GetViewProps()
+        for j in range(props.GetNumberOfItems()):
+            actor = props.GetItemAsObject(j)
+            if actor.IsA("vtkActor") and not actor.GetVisibility():
+                for part in _described_with(actor):
+                    remove_from_cache(reference_id(part))
+
+
+def _described_with(actor) -> list:
+    """The actor and the parts trame-vtk describes with it: mapper, lookup table and property."""
+    mapper = actor.GetMapper()
+    lookup_table = mapper.GetLookupTable() if mapper is not None else None
+    return [part for part in (actor, mapper, lookup_table, actor.GetProperty()) if part is not None]
 
 
 # ------------------------------------------------------------------ cells exported once

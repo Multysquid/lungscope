@@ -22,9 +22,11 @@ from trame_vtk.modules.vtk.serializers import (
 )
 from trame_vtk.modules.vtk.serializers import data as trame_vtk_data
 from trame_vtk.modules.vtk.serializers import helpers as trame_vtk_helpers
+from trame_vtk.modules.vtk.serializers.utils import reference_id
 
 from lungscope.analysis import TimeQuantity
 from lungscope.views import LungScene, add_scene_view, updates
+from lungscope.views.lung_shape import LUNG_OPACITY
 
 
 def small_tree() -> pv.UnstructuredGrid:
@@ -92,6 +94,18 @@ def actor_ids(scene_state: dict) -> set[str]:
     return ids
 
 
+def described(scene_state: dict, vtk_object) -> dict | None:
+    """The properties a scene description gives ``vtk_object``; None if it does not describe it."""
+    wanted = reference_id(vtk_object)
+    items = [scene_state]
+    while items:
+        item = items.pop()
+        if item.get("id") == wanted:
+            return item["properties"]
+        items += item.get("dependencies", [])
+    return None
+
+
 def test_an_update_sends_the_changes_only(page):
     before = page.server.state[page.key]
     page.scene.show("pressure (mean)")
@@ -123,6 +137,40 @@ def test_changes_after_a_page_opened_follow_on_from_its_scene(page):
     page.scene.update_view()
     after = changes(page)[-1]
     assert actor_ids(after) == actor_ids(full_scene(page))
+
+
+def parts(actor) -> list:
+    """An actor and what trame-vtk describes with it: its mapper, the mapper's lookup table, its property."""
+    return [actor, actor.GetMapper(), actor.GetMapper().GetLookupTable(), actor.GetProperty()]
+
+
+def test_a_part_shown_again_is_described_whole(page):
+    # trame-vtk describes no mapper or property of a hidden actor, and otherwise only what changed
+    # since it last described them; a page that opened while the lung was hidden makes the lung's
+    # parts from this description, with vtk.js's defaults for all it is not told
+    lung = page.scene.lung_actor
+    page.scene.set_lung_visible(False)
+    page.scene.update_view()
+    page.scene.set_lung_visible(True)
+    page.scene.update_view()
+    shown = changes(page)[-1]
+    assert described(shown, lung.GetProperty()).get("opacity") == LUNG_OPACITY
+    full = full_scene(page)
+    assert [described(shown, part) for part in parts(lung)] == [described(full, part) for part in parts(lung)]
+
+
+def test_a_part_hidden_when_a_page_opened_is_described_whole_when_shown(page):
+    units = page.scene._actors["units"][0]
+    page.scene.set_units_visible(False)
+    page.scene.update_view()
+    opened = page.root.get_server_state()["state"][page.key]
+    assert described(opened, units) is None  # the page that opens knows nothing of the units
+    page.root.life_cycle_update("client_connected")
+    page.scene.set_units_visible(True)
+    page.scene.update_view()
+    shown = changes(page)[-1]
+    full = full_scene(page)
+    assert [described(shown, part) for part in parts(units)] == [described(full, part) for part in parts(units)]
 
 
 def serialize_window(window, new_state=True, context=None):
