@@ -14,6 +14,8 @@ from lungscope import analysis, data
 
 ROOT = Path(__file__).resolve().parents[1]
 STUDY = Path(os.environ.get("LUNGSCOPE_STUDY", ROOT / "output" / "random_field" / "study.json")).expanduser()
+LARGE = ROOT / "output" / "random_field_large" / "study.json"  # the gen-16 lung, where it is there too
+LARGE = Path(os.environ.get("LUNGSCOPE_LARGE_STUDY", LARGE)).expanduser()
 pytestmark = pytest.mark.skipif(not STUDY.is_file(), reason="study output not available (see LUNGSCOPE_STUDY)")
 
 
@@ -68,3 +70,25 @@ def test_expansion_of_the_terminal_units(study):
     np.testing.assert_allclose(total, study["total_volume_ratio_at_0_5_s"], rtol=1e-12)
     assert (mean.start[:, units] > 1).all()  # the inlet pressure inflates every unit
     assert (spread.start[:, units] > 0).all()  # their stiffness differs between the runs
+
+
+def check_rebuilt_field(study, method):
+    """Each sample's elasticity_e, as its mesh file holds it, is what run_uq.py made of its xi."""
+    rebuilt = analysis.reconstruct_field(study)
+    assert rebuilt.method == method
+    assert rebuilt.mismatch < 1e-14
+    units = study["block_id"].values == 2
+    np.testing.assert_allclose(rebuilt.nominal[units], 6000.0, rtol=1e-14)  # the example's lung.vtu
+    np.testing.assert_array_equal(rebuilt.nominal[~units], 0.0)  # the airways' placeholder
+    assert np.isfinite(rebuilt.log_field[:, units]).all() and np.isnan(rebuilt.log_field[:, ~units]).all()
+    names = [sampled.name for sampled in analysis.sampled_inputs(study)]
+    assert names == ["elasticity_e", "random field log(E/E₀)"]
+
+
+def test_the_cholesky_factor_rebuilds_every_samples_elasticity(study):
+    check_rebuilt_field(study, "the Cholesky factor of the prior's covariance (σ_log 0.25, ℓ 18 mm)")
+
+
+@pytest.mark.skipif(not LARGE.is_file(), reason="gen-16 study output not available (see LUNGSCOPE_LARGE_STUDY)")
+def test_the_kle_modes_rebuild_every_samples_elasticity_on_the_gen_16_lung():
+    check_rebuilt_field(data.load_study(LARGE), "the 40 KLE modes of kle_modes.npz (99.0 % of the variance)")

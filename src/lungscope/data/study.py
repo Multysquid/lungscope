@@ -11,7 +11,11 @@ mesh and its 4C result series, links them, checks the links and returns an ``xar
     data    every cell array of the 4C results          (realization, time, entity)
             input cell arrays that differ between samples (realization, entity), e.g. elasticity_e
             the random-field coefficients               (realization, coefficient)
+            the random field's modes, where the prior names a file of them (``kle_modes_file``)
+                                                        (entity, coefficient), NaN off its cells
             numeric results recorded in study.json      (realization), e.g. the QUEENS response
+    attrs   seed, requested_samples, and the prior's entries as prior_<key> (a group of them, such
+            as the KLE's diagnostics, as prior_<group>_<key>)
 
 NaN means "not defined for this element": 4C writes NaN, e.g. volume on airways. Only samples
 with status "complete" are loaded. Result cells are matched to input cells by their two
@@ -113,10 +117,40 @@ def load_study(study_json: str | Path) -> xr.Dataset:
     for key in ("seed", "requested_samples"):
         if key in index:
             ds.attrs[key] = index[key]
-    for key, value in index.get("prior", {}).items():
+    prior = index.get("prior", {})
+    for key, value in prior.items():
         if isinstance(value, int | float | str):
             ds.attrs[f"prior_{key}"] = value
+        elif isinstance(value, dict):  # e.g. the KLE's diagnostics: prior_kle_num_modes, ...
+            for name, entry in value.items():
+                if isinstance(entry, int | float | str):
+                    ds.attrs[f"prior_{key}_{name}"] = entry
+    if names and isinstance(prior.get("kle_modes_file"), str):
+        modes = read_field_modes(folder / prior["kle_modes_file"], ends, len(names), scale)
+        ds["random_field_modes"] = (("entity", "coefficient"), modes)
     return ds
+
+
+def read_field_modes(npz: Path, ends: np.ndarray, count: int, scale: float) -> np.ndarray:
+    """The random field's modes per input cell, (cells, count), NaN on the cells without them.
+
+    The file is the one the large-lung run_uq.py writes (kle_modes.npz): ``modes`` (units, count)
+    for the input mesh's cells ``terminal_cell_ids``, whose midpoints are its ``centers``. Refused
+    (ValueError) if its cells, their centres or the number of modes do not fit the study.
+    """
+    with np.load(npz) as kle:
+        modes, cells, centres = (np.asarray(kle[name]) for name in ("modes", "terminal_cell_ids", "centers"))
+    if modes.shape != (len(cells), count) or centres.shape != (len(cells), 3):
+        raise ValueError(
+            f"{npz}: modes {modes.shape} and centres {centres.shape} for {len(cells)} cells and {count} coefficients"
+        )
+    if len(np.unique(cells)) != len(cells) or cells.min(initial=0) < 0 or cells.max(initial=-1) >= len(ends):
+        raise ValueError(f"{npz}: its cell ids do not fit the {len(ends)} input cells")
+    if not np.allclose(centres, ends[cells].mean(axis=1), rtol=0, atol=1e-9 * scale):
+        raise ValueError(f"{npz}: its centres are not the midpoints of its cells")
+    field = np.full((len(ends), count), np.nan)
+    field[cells] = modes
+    return field
 
 
 def read_input(vtu: Path) -> tuple[np.ndarray, dict[str, np.ndarray]]:

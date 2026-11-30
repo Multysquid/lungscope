@@ -23,7 +23,9 @@ Input/Output mode switch in the top left corner. The output mode is the viewer d
 The input mode shows the model's inputs instead: the side panel lists the inputs that differ
 between the samples, the bottom panel (in place of the time bar) picks a sample, or the mean or
 the standard deviation over the samples, from a table and a chart of each sample's values, and
-the popup plots the clicked element's input in every sample.
+the popup plots the clicked element's input in every sample. A random field that can be rebuilt
+from the samples' coefficients ξ (see ``analysis.reconstruct_field``) is shown rebuilt, and as the
+field log(E/E₀) itself; a line under the list says how and how well it matches the sample files.
 """
 
 import argparse
@@ -241,6 +243,7 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     state.input_by = next(iter(inputs), None)
     state.input_pick = 0  # the first sample
     state.input_panel = sample_panel(inputs[state.input_by]) if inputs else None
+    state.input_note = inputs[state.input_by].note if inputs else ""  # under the list: where its values come from
     popup = {"key": None, "chart": None}  # the chart shown: for which element and quantity or input
 
     @server.trigger("click_element")
@@ -365,6 +368,7 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     def on_input_by(input_by, **_):
         if input_by in inputs:
             state.input_panel = sample_panel(inputs[input_by])
+            state.input_note = inputs[input_by].note
             if in_input_mode():
                 show_mode()
 
@@ -594,7 +598,8 @@ def _mode_switch() -> None:
 
 
 def _input_list() -> None:
-    """Side panel in the input mode: the inputs that differ between the samples (state input_items)."""
+    """Side panel in the input mode: the inputs that differ between the samples (state input_items),
+    and under them where the shown input's values come from (``input_note``), e.g. rebuilt from ξ."""
     with html.Div(classes="d-flex flex-column fill-height"):
         html.Div("Inputs", classes="text-subtitle-1 font-weight-medium px-4 pt-3 pb-1")
         with v3.VList(density="compact", nav=True, classes="pt-0", style="overflow-y: auto; flex: 1 1 0"):
@@ -609,6 +614,7 @@ def _input_list() -> None:
                 color="primary",
                 rounded="lg",
             )
+        html.Div("{{ input_note }}", v_if="input_note", classes="text-caption px-4 pt-2 pb-3", style=f"color: {MUTED}")
 
 
 def _time_bar(count: int) -> None:

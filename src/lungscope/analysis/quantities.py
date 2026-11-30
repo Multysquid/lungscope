@@ -9,14 +9,23 @@ views decide how to draw them.
 
 The pressures are known at both ends of every element. The expansion V/V₀ of a terminal unit,
 its volume over its reference volume, is a quantity of the whole unit; airways have none.
+
+A random elasticity field is rebuilt from the coefficients for the input mode (``random_field``):
+elasticity_e from ξ, and the field log(E/E₀) itself as an input of its own.
 """
 
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import xarray as xr
 
+from lungscope.analysis.random_field import (
+    FIELD_BLOCK,
+    FIELD_INPUT,
+    FieldReconstruction,
+    reconstruct_field,
+)
 from lungscope.analysis.statistics import ensemble_mean, run_spread
 
 
@@ -98,23 +107,26 @@ def input_quantities(study: xr.Dataset) -> list[InputQuantity]:
             continue
         members = np.array(variable.values, dtype=float)
         members[:, placeholders(members, blocks)] = np.nan
-        spread = run_spread(members)
-        unit = variable.attrs.get("units", "")
-        in_unit = f" [{unit}]" if unit else ""
-        common = {"input": name, "members": members, "realizations": realizations, "unit": unit}
-        quantities.append(
-            InputQuantity(f"{name} (mean)", f"{name}{in_unit}, mean of {count} samples", values=spread.mean, **common)
-        )
-        quantities.append(
-            InputQuantity(
-                f"{name} (std)",
-                f"{name} standard deviation{in_unit}, {count} samples",
-                values=spread.std,
-                uncertain=True,
-                **common,
-            )
-        )
+        quantities += _input_pair(name, members, realizations, variable.attrs.get("units", ""))
     return quantities
+
+
+def _input_pair(name: str, members: np.ndarray, realizations: np.ndarray, unit: str) -> list[InputQuantity]:
+    """"<name> (mean)" and "<name> (std)" of one input's values per sample (members)."""
+    count = len(realizations)
+    spread = run_spread(members)
+    in_unit = f" [{unit}]" if unit else ""
+    common = {"input": name, "members": members, "realizations": realizations, "unit": unit}
+    return [
+        InputQuantity(f"{name} (mean)", f"{name}{in_unit}, mean of {count} samples", values=spread.mean, **common),
+        InputQuantity(
+            f"{name} (std)",
+            f"{name} standard deviation{in_unit}, {count} samples",
+            values=spread.std,
+            uncertain=True,
+            **common,
+        ),
+    ]
 
 
 @dataclass(frozen=True)
@@ -125,18 +137,27 @@ class SampledInput:
     deviation over the samples per element.
     """
 
-    name: str  # the input cell array, e.g. "elasticity_e"
+    name: str  # the input cell array, e.g. "elasticity_e", or the random field rebuilt from xi
     unit: str
     members: np.ndarray  # (realization, entity): each sample's value, NaN where the input is not defined
     realizations: np.ndarray  # the sample ids of the rows of ``members``
     mean: InputQuantity  # "<name> (mean)": the mean over the samples, per element
     std: InputQuantity  # "<name> (std)": their sample standard deviation (ddof = 1), per element
+    note: str = ""  # where the values come from, when not from the sample files alone
+
+
+LOG_FIELD = "random field log(E/E₀)"  # the rebuilt random field, as an input of its own
+RECONSTRUCTION_TOLERANCE = 1e-9  # rebuilt values that differ more from the files' are not shown as the input
 
 
 def sampled_inputs(study: xr.Dataset) -> list[SampledInput]:
     """Every input that differs between the samples, with its mean and standard deviation over them.
 
-    The inputs and their statistics are those of ``input_quantities``, in dataset order.
+    The inputs and their statistics are those of ``input_quantities``, in dataset order. Where the
+    study's random field can be rebuilt from its coefficients (``reconstruct_field``), the input it
+    makes random (elasticity_e) takes the rebuilt values, if they agree with the files' to
+    RECONSTRUCTION_TOLERANCE (relative), and "random field log(E/E₀)" follows it: F ξ on the
+    terminal units. Their ``note`` says how they were made and how well they agree.
     """
     pairs: dict[str, dict[str, InputQuantity]] = {}
     for quantity in input_quantities(study):
@@ -145,7 +166,50 @@ def sampled_inputs(study: xr.Dataset) -> list[SampledInput]:
     for name, pair in pairs.items():
         mean = pair["mean"]
         inputs.append(SampledInput(name, mean.unit, mean.members, mean.realizations, mean, pair["std"]))
-    return inputs
+    rebuilt = reconstruct_field(study)
+    if rebuilt is None or FIELD_INPUT not in [sampled.name for sampled in inputs]:
+        return inputs
+    return [field for sampled in inputs for field in _with_field(sampled, rebuilt, study)]
+
+
+def _with_field(sampled: SampledInput, rebuilt: FieldReconstruction, study: xr.Dataset) -> list[SampledInput]:
+    """The input as it is, or for the random field's input: it rebuilt from xi, and the field itself."""
+    if sampled.name != FIELD_INPUT:
+        return [sampled]
+    realizations, unit = sampled.realizations, sampled.unit
+    method, mismatch = rebuilt.method, rebuilt.mismatch
+    if mismatch <= RECONSTRUCTION_TOLERANCE:
+        agreement = "exactly" if mismatch == 0 else f"to {mismatch:.0e}"
+        members = np.where(np.isnan(sampled.members), np.nan, rebuilt.elasticity)  # the files' placeholders
+        nominal = _nominal(rebuilt.nominal[np.asarray(study["block_id"].values) == FIELD_BLOCK], unit)
+        note = (
+            f"Rebuilt from ξ: E₀ · exp(F·ξ) on the terminal units, with E₀ = {nominal} from the sample "
+            f"files and F as for the {LOG_FIELD}. The sample files agree {agreement}."
+        )
+        pair = _input_pair(FIELD_INPUT, members, realizations, unit)
+        sampled = SampledInput(FIELD_INPUT, unit, members, realizations, *pair, note)
+        field_note = f"F·ξ on the terminal units, with F {method}. It gives the sample files' {FIELD_INPUT} {agreement}."
+    else:
+        difference = f"by up to {mismatch:.1e} (relative)"
+        sampled = replace(sampled, note=f"From the sample files: rebuilt from ξ, it differs from them {difference}.")
+        field_note = (
+            f"F·ξ on the terminal units, with F {method}. The {FIELD_INPUT} it gives differs from the "
+            f"sample files' {difference}."
+        )
+    pair = _input_pair(LOG_FIELD, rebuilt.log_field, realizations, "")
+    return [sampled, SampledInput(LOG_FIELD, "", rebuilt.log_field, realizations, *pair, field_note)]
+
+
+def _nominal(values: np.ndarray, unit: str) -> str:
+    """E₀ on the terminal units in words: one value, or the range of them."""
+    values = values[np.isfinite(values)]
+    if not values.size:
+        return "E₀"
+    low, high = float(values.min()), float(values.max())
+    unit = f" {unit}" if unit else ""
+    if high - low <= 1e-9 * max(abs(low), abs(high)):
+        return f"{high:.6g}{unit}"
+    return f"{low:.4g} to {high:.4g}{unit}"
 
 
 def terminal_units(study: xr.Dataset) -> np.ndarray:

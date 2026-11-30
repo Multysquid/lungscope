@@ -14,7 +14,11 @@ Public interface
     volume, v_0, ...);
   - inputs that differ between samples (realization, entity), e.g. elasticity_e;
   - ``xi`` (realization, coefficient): the random-field coefficients;
-  - numeric results recorded in study.json (realization), e.g. the QUEENS response.
+  - ``random_field_modes`` (entity, coefficient), where the prior names a file of the field's
+    modes (``kle_modes_file``, as the large-lung run_uq.py writes it): log(E/E₀) = modes @ xi on
+    its cells, NaN on the others; refused if the file's cells or centres do not fit the mesh;
+  - numeric results recorded in study.json (realization), e.g. the QUEENS response;
+  - attrs: the prior's entries as ``prior_<key>``, a group of them as ``prior_<group>_<key>``.
 
   NaN means "not defined for this element"; units are in each variable's ``units`` attribute.
 - ``load_mesh(path) -> pyvista.UnstructuredGrid``: one mesh file; a multi-block file is merged.
