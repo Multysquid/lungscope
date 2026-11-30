@@ -15,7 +15,8 @@ trame's own options apply as well, e.g. ``--port 8080``, or ``--server`` to open
 The app reads the files through ``data`` and computes the quantities through ``analysis``. It
 builds the trame layout and coordinates the selections between the views: the coloring
 ("Color by"), the time step (time bar and playback), the value window and the dynamic range (the
-legend's slider and switch) and the clicked element, whose runs a popup plots. A click opens the popup with the quantity shown, or the pressure while the coloring does
+legend's slider and switch) and the clicked element, whose runs a popup plots. The "One sample"
+colorings show one run's values, which a sample picker in the time bar steps through. A click opens the popup with the quantity shown, or the pressure while the coloring does
 not change over time; the popup follows the time step and the coloring until it is closed.
 
 A study whose inputs differ between the samples (such as a random elasticity field) gets an
@@ -56,6 +57,7 @@ from lungscope.views import (
     figure_at,
     lobe_surface,
     run_chart,
+    run_readout,
     sample_chart,
     sample_figure_at,
     sample_panel,
@@ -121,8 +123,10 @@ def main() -> None:
             lung = lobe_surface([lobe.mask for lobe in lobes.lobes], placed)
         if args.study is not None:
             study = load_study(path)
-            quantities, inputs = time_quantities(study), sampled_inputs(study)
-            scene = LungScene(entity_mesh(study), study["time"].values, quantities, lung=lung, inputs=inputs)
+            quantities, inputs, samples = time_quantities(study), sampled_inputs(study), study["realization"].values
+            scene = LungScene(
+                entity_mesh(study), study["time"].values, quantities, lung=lung, inputs=inputs, samples=samples
+            )
             build_viewer(server, scene, f"{path.parent.name} ({study.sizes['realization']} samples)")
         else:
             build_viewer(server, LungScene(load_mesh(path), lung=lung), path.name)
@@ -210,6 +214,12 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     a position, MEAN or STD). Another sample keeps the value window, as another time step does;
     the dynamic range has a setting of its own in each mode (see ``LungScene.set_dynamic``). The
     output mode keeps its coloring and time step for the way back; playback stops on the way in.
+
+    The "One sample" colorings of the output mode (``run_names``) show one run, ``run_pick`` (a
+    position; ``run_ids`` are the sample ids), which the time bar's sample picker sets. It is the
+    input mode's sample too: picking a sample in either mode picks it in the other, while the
+    input mode's mean and standard deviation leave it. Another run keeps the value window, and the
+    popup draws the run bold.
     """
     state = server.state
     times = scene.times
@@ -244,6 +254,9 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     state.input_pick = 0  # the first sample
     state.input_panel = sample_panel(inputs[state.input_by]) if inputs else None
     state.input_note = inputs[state.input_by].note if inputs else ""  # under the list: where its values come from
+    state.run_names = list(scene.runs)  # the "One sample" colorings, for which the time bar picks the run
+    state.run_ids = [int(sample) for sample in scene.samples]
+    state.run_pick = scene.run_pick  # their run, by position; the input mode's sample as well
     popup = {"key": None, "chart": None}  # the chart shown: for which element and quantity or input
 
     @server.trigger("click_element")
@@ -279,7 +292,7 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
         if in_input_mode():
             update_input_popup(element)
             return
-        quantity = charted.get(state.color_by) or next(iter(charted.values()))
+        quantity = charted.get(state.color_by) or scene.runs.get(state.color_by) or next(iter(charted.values()))
         if popup["key"] != (element, quantity.name):
             popup["key"] = (element, quantity.name)
             popup["chart"] = run_chart(
@@ -290,16 +303,19 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
                 revision=f"{element}/{quantity.name}",
             )
         chart, step = popup["chart"], int(state.time_index)
+        run, name = None, ""  # the run the 3D view shows, drawn bold
+        if state.color_by in scene.runs:
+            run, name = scene.run_pick, f"sample {int(scene.samples[scene.run_pick])}"
         unit = f" [{quantity.unit}]" if quantity.unit else ""
         state.pick = {
             "title": element_title(scene.mesh, element, bool(scene.units[element])),
             "subtitle": f"{quantity.member_label}{unit} of {len(quantity.members)} runs",
             "note": quantity.member_note,
-            "readout": chart.readouts[step] if chart else None,
+            "readout": run_readout(chart, step, run, name) if chart else None,
             "missing": "" if chart else f"The {quantity.member_label} is not defined for this element.",
         }
         if chart:
-            state.pick_chart = figure_at(chart, step)
+            state.pick_chart = figure_at(chart, step, run, name)
 
     def update_input_popup(element: int) -> None:
         """The popup in the input mode: the element's value of the shown input in every sample."""
@@ -373,9 +389,34 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
                 show_mode()
 
     @state.change("input_pick")
-    def on_input_pick(**_):
+    def on_input_pick(input_pick, **_):
+        if input_pick not in (MEAN, STD) and scene.runs:  # a sample: the output mode's run too
+            try:
+                position = int(input_pick)
+            except (TypeError, ValueError):
+                position = None
+            if position is not None and position != state.run_pick:
+                state.run_pick = position
         if in_input_mode():
             show_mode()
+
+    @state.change("run_pick")
+    def on_run_pick(run_pick, **_):
+        """Another run for the "One sample" colorings; it is the input mode's sample, too."""
+        try:
+            position = int(run_pick)
+        except (TypeError, ValueError):
+            position = scene.run_pick
+        legend = scene.set_run(position)
+        if scene.run_pick != run_pick:  # out of range: the nearest run
+            state.run_pick = scene.run_pick
+        if legend is not None:
+            state.legend = legend
+            scene.update_view()
+        if inputs and state.input_pick != scene.run_pick:
+            state.input_pick = scene.run_pick
+        if state.pick_element is not None and not in_input_mode():
+            update_popup()
 
     window = {"task": None, "asked": 0}  # the latest window comes in while the one before is drawn
 
@@ -617,6 +658,28 @@ def _input_list() -> None:
         html.Div("{{ input_note }}", v_if="input_note", classes="text-caption px-4 pt-2 pb-3", style=f"color: {MUTED}")
 
 
+def _sample_stepper() -> None:
+    """In the time bar, while a "One sample" coloring is shown: which run, ◀ sample 3 ▶ (``run_pick``)."""
+    with html.Div(v_if="run_names.includes(color_by)", classes="d-flex align-center"):
+        v3.VDivider(vertical=True, classes="mx-3")
+        _sample_step(-1, "mdi-chevron-left", "Previous sample", disabled="run_pick <= 0")
+        html.Div("sample {{ run_ids[run_pick] }}", classes="text-body-2 text-no-wrap text-center", style="min-width: 76px")
+        _sample_step(1, "mdi-chevron-right", "Next sample", disabled="run_pick >= run_ids.length - 1")
+
+
+def _sample_step(step: int, icon: str, label: str, disabled: str) -> None:
+    """A button of the sample picker: ``step`` samples on, within the samples."""
+    with v3.VBtn(
+        icon=True,
+        size="small",
+        variant="text",
+        disabled=(disabled,),
+        click=f"run_pick = Math.min(Math.max(run_pick + ({step}), 0), run_ids.length - 1)",
+        raw_attrs=[f'title="{label}"', f'aria-label="{label}"'],
+    ):
+        v3.VIcon(icon)
+
+
 def _time_bar(count: int) -> None:
     """Bottom bar: playback buttons, the time step slider, and the playback speed."""
     with html.Div(classes="d-flex align-center w-100 py-1", style="gap: 2px"):
@@ -645,6 +708,7 @@ def _time_bar(count: int) -> None:
             classes="text-body-2 text-no-wrap",
             style="min-width: 170px",
         )
+        _sample_stepper()
         v3.VDivider(vertical=True, classes="mx-3")
         html.Div("Speed", classes="text-body-2 mr-2")
         v3.VSlider(

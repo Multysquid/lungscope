@@ -148,9 +148,11 @@ def test_viewer_page():
     assert [group["title"] for group in state.color_groups] == [
         "Constant over time",
         "Changing over time",
+        "One sample, changing over time",
         "Uncertain and changing over time",
     ]
-    assert state.color_groups[2]["items"] == ["pressure (std)"]
+    assert state.color_groups[2]["items"] == ["pressure (sample)", "pressure differential (sample)"]
+    assert state.color_groups[3]["items"] == ["pressure (std)"]
     assert state.pick_modes == ["click"]
     assert state.pick is None
     page = layout.html
@@ -234,6 +236,55 @@ def test_popup_follows_the_click_the_time_step_and_the_coloring():
     assert state.pick is None
 
 
+def test_one_sample_colorings_show_the_run_that_the_time_bar_picks():
+    server, scene, layout = viewer("test_one_sample")
+    state = server.state
+    assert (state.run_names, state.run_ids, state.run_pick) == (
+        ["pressure (sample)", "pressure differential (sample)"], [0, 1], 0
+    )
+    assert "run_names.includes(color_by)" in layout.html and "Next sample" in layout.html  # the sample picker
+    study = tiny_study()
+    send(state, color_by="pressure (sample)", time_index=1)
+    assert state.legend["title"] == "pressure [Pa], sample 0"
+    np.testing.assert_array_equal(scene._field.start, study["p_1"].values[0])  # run 0, at both ends
+    np.testing.assert_array_equal(scene._field.end, study["p_2"].values[0])
+    for got, (_, _, element, position) in zip(drawn(scene), scene._painted, strict=True):
+        np.testing.assert_allclose(got, end_field_values(scene._field, 1, element, position))
+
+    click(server, THROUGH_UNIT_3)
+    bold = state.pick_chart["data"][-2]  # the run the view shows, in the upper panel
+    assert bold["name"] == "sample 0" and state.pick["readout"]["items"][0]["label"] == "sample 0"
+    send(state, run_pick=1)
+    assert state.legend["title"] == "pressure [Pa], sample 1"
+    np.testing.assert_array_equal(scene._field.start, study["p_1"].values[1])
+    bold = state.pick_chart["data"][-2]
+    assert bold["name"] == "sample 1"
+    np.testing.assert_allclose(bold["y"], study["p_1"].values[1, :, 3], atol=1e-6)  # unit 3: its entrance
+    send(state, run_pick=7)  # beyond the last sample: the last
+    assert state.run_pick == 1
+    send(state, color_by="pressure (mean)")  # the mean: no run drawn bold
+    assert all(trace.get("name") != "sample 1" for trace in state.pick_chart["data"])
+    assert [item["label"] for item in state.pick["readout"]["items"]] == ["mean", "std", "min–max"]
+
+
+def test_a_large_trees_overview_shows_one_sample():
+    server = get_server("test_large_one_sample", client_type="vue3")
+    study = with_volumes(tree_study())
+    scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
+    assert scene.overview is not None
+    build_viewer(server, scene, "tree (2 samples)")
+    server.state.ready()
+    state = server.state
+    send(state, color_by="expansion (sample)", time_index=2, run_pick=1)
+    assert state.legend["title"] == "expansion V/V₀, sample 1"
+    np.testing.assert_array_equal(scene._field.start, scene.runs["expansion (sample)"].members[1])
+    values = drawn(scene)
+    for got, (_, _, element, position) in zip(values, scene._painted, strict=True):
+        np.testing.assert_allclose(got, end_field_values(scene._field, 2, element, position))
+    tubes, lines, dots = values
+    assert np.isnan(tubes).all() and np.isnan(lines).all() and np.isfinite(dots).all()
+
+
 def test_the_expansion_colors_the_terminal_units_and_a_click_plots_their_runs():
     """With the volumes 4C writes, the terminal units' expansion V/V₀ is a coloring over time (the
     airways have none), and a click on a unit plots it in every run."""
@@ -244,7 +295,8 @@ def test_the_expansion_colors_the_terminal_units_and_a_click_plots_their_runs():
     server.state.ready()
     state = server.state
     assert state.color_groups[1]["items"] == ["pressure (mean)", "pressure differential (mean)", "expansion (mean)"]
-    assert state.color_groups[2]["items"] == ["pressure (std)", "expansion (std)"]
+    assert state.color_groups[2]["items"] == ["pressure (sample)", "pressure differential (sample)", "expansion (sample)"]
+    assert state.color_groups[3]["items"] == ["pressure (std)", "expansion (std)"]
 
     send(state, color_by="expansion (mean)", time_index=1)
     assert state.legend["title"] == "expansion V/V₀, mean of 2 samples"

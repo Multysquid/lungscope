@@ -4,7 +4,8 @@ The chart is a Plotly figure as plain data (lists and dicts) for trame-plotly. T
 the time axis: the values (each run thin and gray, their min–max band, the mean in bold) and
 each run's difference from the mean, where a spread too small to see beside the values shows
 (pressures of hundreds of Pa differ by hundredths of a Pa between the runs). A vertical line
-marks the selected time step. ``add_run_chart`` puts the chart into the page.
+marks the selected time step, and the run the 3D view shows, if it shows one, is drawn bold.
+``add_run_chart`` puts the chart into the page.
 
 In the input mode the plot shows an input of the element instead (``sample_chart``): its value
 in every sample as a dot, with the mean and a band of one standard deviation around it, and the
@@ -30,6 +31,7 @@ from lungscope.analysis import Spread, run_spread
 
 MEAN_COLOR = "#2a78d6"  # the accent: the mean is the series the chart is about
 RUN_COLOR = "rgba(137, 135, 129, 0.55)"  # each run: muted gray, behind the mean
+PICKED_COLOR = "#d55e00"  # the run the 3D view shows: apart from the mean's blue, also for color blindness
 BAND_COLOR = "rgba(42, 120, 214, 0.12)"  # min–max: a wash of the mean's hue
 TEXT_COLOR = "#52514e"
 MUTED_COLOR = "#898781"
@@ -88,6 +90,10 @@ class RunChart:
     figure: dict  # Plotly figure (data and layout) without the time step marker
     times: np.ndarray
     readouts: list[dict]  # per time step: "time" and "items" (label, value) in words
+    runs: np.ndarray | None = None  # (realization, time): the values, for a picked run (figure_at)
+    mean: np.ndarray | None = None  # (time,): their mean
+    digits: int = 2  # decimals of the values in words
+    unit: str = ""
 
 
 def add_run_chart(state_name: str, height: int) -> None:
@@ -165,18 +171,48 @@ def run_chart(times, runs, label: str, unit: str, revision: str) -> RunChart | N
     ]
     layout["uirevision"] = revision
     readouts = [_readout(spread, step, time, digits, suffix) for step, time in enumerate(times)]
-    return RunChart({"data": data, "layout": layout}, times, readouts)
+    return RunChart({"data": data, "layout": layout}, times, readouts, runs, spread.mean, digits, unit)
 
 
-def figure_at(chart: RunChart, step: int) -> dict:
-    """The chart's figure with a vertical line at time step ``step``, across both panels."""
+def figure_at(chart: RunChart, step: int, run: int | None = None, name: str = "") -> dict:
+    """The chart's figure with a vertical line at time step ``step``, across both panels.
+
+    ``run`` (a position among the runs) is drawn bold in both panels, as ``name``, e.g.
+    "sample 3": the run the 3D view shows.
+    """
     t = float(chart.times[min(max(int(step), 0), len(chart.times) - 1)])
     line = {
         "type": "line", "x0": t, "x1": t, "y0": 0, "y1": 1, "layer": "above",
         "line": {"color": TEXT_COLOR, "width": 1},
     }
     shapes = [{**line, "xref": "x", "yref": "y domain"}, {**line, "xref": "x2", "yref": "y2 domain"}]
-    return {"data": chart.figure["data"], "layout": {**chart.figure["layout"], "shapes": shapes}}
+    data = chart.figure["data"]
+    if _has_run(chart, run):
+        x, value = _data(chart.times), f"%{{y:.{chart.digits}f}}{' ' + chart.unit if chart.unit else ''}"
+        picked = {"type": "scatter", "x": x, "mode": "lines", "line": {"color": PICKED_COLOR, "width": 2.5}}
+        data = [
+            *data,
+            {**picked, "y": _data(chart.runs[run], chart.digits), "name": name, "legendgroup": "picked",
+             "hovertemplate": f"{value} · {name}<extra></extra>", "xaxis": "x", "yaxis": "y"},
+            {**picked, "y": _data(chart.runs[run] - chart.mean, chart.digits), "name": name, "legendgroup": "picked",
+             "showlegend": False, "hoverinfo": "skip", "xaxis": "x2", "yaxis": "y2"},
+        ]
+    return {"data": data, "layout": {**chart.figure["layout"], "shapes": shapes}}
+
+
+def run_readout(chart: RunChart, step: int, run: int | None = None, name: str = "") -> dict:
+    """What the chart shows at time step ``step``, in words; with ``run``, first its value, as ``name``."""
+    step = min(max(int(step), 0), len(chart.readouts) - 1)
+    readout = chart.readouts[step]
+    if not _has_run(chart, run):
+        return readout
+    value = chart.runs[run][step]
+    shown = f"{value:.{chart.digits}f}{' ' + chart.unit if chart.unit else ''}" if np.isfinite(value) else "none"
+    return {**readout, "items": [{"label": name, "value": shown}, *readout["items"]]}
+
+
+def _has_run(chart: RunChart, run) -> bool:
+    return chart.runs is not None and isinstance(run, int) and 0 <= run < len(chart.runs)
 
 
 @dataclass

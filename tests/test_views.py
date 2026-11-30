@@ -32,7 +32,7 @@ from lungscope.views.coloring import (
 from lungscope.views.geometry import DrawnCells, build_geometry, mesh_nodes, tube_radii
 from lungscope.views.lung_shape import analyse_tree, front_view, lung_surface
 from lungscope.views.picking import ElementPicker
-from lungscope.views.run_chart import figure_at, run_chart
+from lungscope.views.run_chart import figure_at, run_chart, run_readout
 from lungscope.views.scene import LungScene, _field
 
 
@@ -321,9 +321,9 @@ def test_scene_colors_paints_and_picks(tree):
     mean = members.mean(axis=0)
     pressure = TimeQuantity("pressure (mean)", "pressure [Pa]", mean, mean + 1, members=members, unit="Pa")
     scene = LungScene(tree, times=[0.1, 0.2], quantities=[pressure])
-    assert scene.options == ["Solid color", "radius", "v0", "pressure (mean)"]
+    assert scene.options == ["Solid color", "radius", "v0", "pressure (mean)", "pressure (sample)"]
     assert scene.color_by == "Solid color"  # no generation array to start with
-    assert [group["items"] for group in scene.groups][1:] == [["pressure (mean)"], []]
+    assert [group["items"] for group in scene.groups][1:] == [["pressure (mean)"], ["pressure (sample)"], []]
     assert scene.has_units
 
     assert scene.show("pressure (mean)")["title"] == "pressure [Pa]"
@@ -407,3 +407,51 @@ def test_run_chart():
     assert [shape["x0"] for shape in figure["layout"]["shapes"]] == [0.3, 0.3]
     assert "shapes" not in chart.figure["layout"]  # the cached figure stays without a marker
     assert run_chart(times, np.full((3, 3), np.nan), "pressure", "Pa", revision="x") is None
+
+
+def test_the_run_chart_draws_the_run_the_view_shows_bold():
+    times = np.array([0.1, 0.2, 0.3])
+    runs = np.array([[1.0, 2.0, 3.0], [1.1, 2.2, 3.3], [0.9, 1.8, 2.7]])
+    chart = run_chart(times, runs, "pressure", "Pa", revision="7/pressure")
+    figure = figure_at(chart, 1, run=1, name="sample 1")
+    top, bottom = figure["data"][-2:]
+    assert (top["name"], top["line"]["width"], top["yaxis"], bottom["yaxis"]) == ("sample 1", 2.5, "y", "y2")
+    np.testing.assert_allclose(top["y"], [1.1, 2.2, 3.3])
+    np.testing.assert_allclose(bottom["y"], runs[1] - runs.mean(axis=0), atol=1e-9)  # its difference from the mean
+    assert len(chart.figure["data"]) == 8  # the cached figure stays without it
+    readout = run_readout(chart, 1, run=1, name="sample 1")
+    assert readout["items"][0] == {"label": "sample 1", "value": f"{2.2:.{chart.digits}f} Pa"}
+    assert readout["items"][1:] == chart.readouts[1]["items"] and readout["time"] == "t = 0.20 s"
+    assert run_readout(chart, 1) == chart.readouts[1] and len(figure_at(chart, 1)["data"]) == 8  # no run: as before
+
+
+def test_one_sample_choices_draw_one_run_like_the_mean(tree):
+    members = np.array([[[1.0, 2.0], [3.0, 4.0]], [[1.5, 2.5], [3.5, 4.5]]])  # (run, time, element)
+    ends = (members - 0.25, members + 0.25)  # each run's values at both ends
+    mean = members.mean(axis=0)
+    pressure = TimeQuantity(
+        "pressure (mean)", "pressure [Pa], mean of 2 samples", mean - 0.25, mean + 0.25,
+        members=members, member_label="pressure", unit="Pa", member_ends=ends,
+    )
+    spread = TimeQuantity("pressure (std)", "spread", mean, mean, uncertain=True, members=members)
+    scene = LungScene(tree, times=[0.1, 0.2], quantities=[pressure, spread], samples=[7, 9])
+    assert list(scene.runs) == ["pressure (sample)"]  # a mean that carries every run, not a spread
+    assert scene.groups[2] == {"title": "One sample, changing over time", "items": ["pressure (sample)"]}
+    legend = scene.show("pressure (sample)")
+    assert legend["title"] == "pressure [Pa], sample 7" and scene.changes_over_time
+    whole = legend["range"]  # the slider's range: that of all runs, the same for every run
+    scene.paint(1)
+    (airway, *_), (unit, *_) = scene._painted
+    assert drawn(airway).min() == pytest.approx(2.75) and drawn(airway).max() == pytest.approx(3.25)  # run 0's ends
+    np.testing.assert_allclose(drawn(unit), 3.75)  # a terminal unit: its entrance value
+    scene.set_window([2.9, 10.0])
+    legend = scene.set_run(1)
+    assert legend["title"] == "pressure [Pa], sample 9" and scene.run_pick == 1
+    assert legend["range"] == whole
+    assert scene.is_window([2.9, 10.0])  # another run keeps the value window, as another time step does
+    assert drawn(airway).min() == pytest.approx(3.25) and drawn(airway).max() == pytest.approx(3.75)
+    assert scene.set_run(5) is not None and scene.run_pick == 1  # beyond the last run: the last
+    scene.show("radius")
+    assert scene.set_run(0) is None and scene.run_pick == 0  # no run shown: the pick waits for the next
+    assert scene.show("pressure (sample)")["title"] == "pressure [Pa], sample 7"
+    assert len(scene._run_fields) <= 4
