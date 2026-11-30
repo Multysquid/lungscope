@@ -81,6 +81,8 @@ def check_rebuilt_field(study, method):
     np.testing.assert_allclose(rebuilt.nominal[units], 6000.0, rtol=1e-14)  # the example's lung.vtu
     np.testing.assert_array_equal(rebuilt.nominal[~units], 0.0)  # the airways' placeholder
     assert np.isfinite(rebuilt.log_field[:, units]).all() and np.isnan(rebuilt.log_field[:, ~units]).all()
+    names = [sampled.name for sampled in analysis.sampled_inputs(study)]
+    assert names == ["elasticity_e", "random field log(E/E₀)"]
 
 
 def test_the_cholesky_factor_rebuilds_every_samples_elasticity(study):

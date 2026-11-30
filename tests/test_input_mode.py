@@ -6,6 +6,7 @@ import asyncio
 import numpy as np
 import pytest
 import xarray as xr
+from conftest import with_random_field
 from test_app import (
     THROUGH_AIRWAY_1,
     THROUGH_UNIT_3,
@@ -32,6 +33,7 @@ from lungscope.views import (
     sample_readout,
 )
 from lungscope.views.coloring import (
+    DIVERGING_COLORMAP,
     UNCERTAINTY_COLORMAP,
     end_field_values,
     field_range,
@@ -313,6 +315,27 @@ def test_the_popup_follows_the_mode_and_the_sample():
     send(state, mode="output")
     assert state.pick["subtitle"] == "pressure [Pa] of 2 runs"  # the output mode's popup of the same airway
     assert state.pick["readout"]["time"] == "t = 0.10 s"
+
+
+def test_the_input_mode_shows_the_field_rebuilt_from_xi_and_says_how():
+    study = with_random_field(tiny_study(), [[0.8, -1.1], [-0.4, 1.3]])
+    server, scene, _ = input_viewer("test_rebuilt_field", study)
+    state = server.state
+    assert state.input_items == [
+        {"name": "elasticity_e", "where": "terminal units"},
+        {"name": "random field log(E/E₀)", "where": "terminal units"},
+    ]
+    assert state.input_note.startswith("Rebuilt from ξ: E₀ · exp(F·ξ) on the terminal units, with E₀ = 6000 Pa")
+    send(state, mode="input", input_by="random field log(E/E₀)")
+    assert state.input_note.startswith("F·ξ on the terminal units, with F the Cholesky factor of the prior's")
+    assert state.legend["title"] == "random field log(E/E₀), sample 0"
+    assert scene._field.cmap == DIVERGING_COLORMAP and scene._field.lo == -scene._field.hi  # centred on 0
+    click(server, THROUGH_UNIT_3)
+    assert state.pick["subtitle"] == "random field log(E/E₀) in 2 samples"
+    click(server, THROUGH_AIRWAY_1)
+    assert state.pick["missing"] == "The random field log(E/E₀) is not defined for this element."
+    send(state, input_by="elasticity_e")
+    assert state.input_note.startswith("Rebuilt from ξ")
 
 
 def test_a_study_without_inputs_that_differ_has_no_input_mode():

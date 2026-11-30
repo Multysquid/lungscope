@@ -41,9 +41,11 @@ Public interface
 - ``input_quantities(study)``: "<input> (mean)" and "<input> (std)" for every float input that the
   sample files show to differ between the samples, in dataset order.
 - ``SampledInput``: such an input with each sample's value per element (``members``, realization x
-  entity, NaN where it is not defined), the sample ids (``realizations``), its ``unit`` and its
-  ``mean`` and ``std`` (the two ``InputQuantity``).
+  entity, NaN where it is not defined), the sample ids (``realizations``), its ``unit``, its
+  ``mean`` and ``std`` (the two ``InputQuantity``) and a ``note`` on where its values come from.
 - ``sampled_inputs(study)``: every input that differs between the samples, as ``SampledInput``.
+  Where the random field can be rebuilt (``reconstruct_field``), elasticity_e is rebuilt from ξ
+  if it agrees with the files, and "random field log(E/E₀)" follows it.
 - ``field_factor(study)``: the factor F of the study's random field, log(E/E₀) = F ξ on the
   terminal units (unit x coefficient), and what it is: the Cholesky factor of the prior's
   squared-exponential covariance, or the KLE modes the study's modes file holds. None for another
