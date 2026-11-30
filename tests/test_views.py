@@ -32,7 +32,7 @@ from lungscope.views.coloring import (
 from lungscope.views.geometry import DrawnCells, build_geometry, mesh_nodes, tube_radii
 from lungscope.views.lung_shape import analyse_tree, front_view, lung_surface
 from lungscope.views.picking import ElementPicker
-from lungscope.views.run_chart import figure_at, run_chart
+from lungscope.views.run_chart import figure_at, run_chart, run_readout
 from lungscope.views.scene import LungScene, _field
 
 
@@ -407,3 +407,19 @@ def test_run_chart():
     assert [shape["x0"] for shape in figure["layout"]["shapes"]] == [0.3, 0.3]
     assert "shapes" not in chart.figure["layout"]  # the cached figure stays without a marker
     assert run_chart(times, np.full((3, 3), np.nan), "pressure", "Pa", revision="x") is None
+
+
+def test_the_run_chart_draws_the_run_the_view_shows_bold():
+    times = np.array([0.1, 0.2, 0.3])
+    runs = np.array([[1.0, 2.0, 3.0], [1.1, 2.2, 3.3], [0.9, 1.8, 2.7]])
+    chart = run_chart(times, runs, "pressure", "Pa", revision="7/pressure")
+    figure = figure_at(chart, 1, run=1, name="sample 1")
+    top, bottom = figure["data"][-2:]
+    assert (top["name"], top["line"]["width"], top["yaxis"], bottom["yaxis"]) == ("sample 1", 2.5, "y", "y2")
+    np.testing.assert_allclose(top["y"], [1.1, 2.2, 3.3])
+    np.testing.assert_allclose(bottom["y"], runs[1] - runs.mean(axis=0), atol=1e-9)  # its difference from the mean
+    assert len(chart.figure["data"]) == 8  # the cached figure stays without it
+    readout = run_readout(chart, 1, run=1, name="sample 1")
+    assert readout["items"][0] == {"label": "sample 1", "value": f"{2.2:.{chart.digits}f} Pa"}
+    assert readout["items"][1:] == chart.readouts[1]["items"] and readout["time"] == "t = 0.20 s"
+    assert run_readout(chart, 1) == chart.readouts[1] and len(figure_at(chart, 1)["data"]) == 8  # no run: as before

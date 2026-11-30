@@ -50,8 +50,10 @@ Public interface
 - ``run_chart(times, runs, label, unit, revision)``: the plot of one element's runs over time;
   a ``RunChart`` with ``figure`` (a Plotly figure as plain data, without a time marker),
   ``times`` and ``readouts`` (one per time step), or None if no run has a value.
-  ``figure_at(chart, step)`` marks a time step, ``element_title(mesh, element, is_unit)``
-  names the element.
+  ``figure_at(chart, step, run=None, name="")`` marks a time step and draws a run bold (the one
+  the 3D view shows, named e.g. "sample 3"); ``run_readout(chart, step, run=None, name="")``
+  says what the plot shows at the step, the run's value first. ``element_title(mesh, element,
+  is_unit)`` names the element.
 - ``add_run_chart(state_name, height)``: the plot's widget.
 - ``sample_chart(ids, values, label, unit, revision)``: the plot of one element's input in every
   sample, a ``SampleChart`` (or None if it has no value); ``sample_figure_at(chart, pick)`` marks
@@ -81,6 +83,7 @@ from lungscope.views.run_chart import (
     element_title,
     figure_at,
     run_chart,
+    run_readout,
     sample_chart,
     sample_figure_at,
     sample_readout,
@@ -104,6 +107,7 @@ __all__ = [
     "figure_at",
     "lobe_surface",
     "run_chart",
+    "run_readout",
     "sample_chart",
     "sample_figure_at",
     "sample_panel",
