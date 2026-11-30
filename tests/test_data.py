@@ -90,6 +90,45 @@ def test_an_input_array_that_4c_writes_as_well_is_taken_from_the_results(tmp_pat
     np.testing.assert_array_equal(study["p_1"].values[0, :, 0], [3.0, 4.0])
 
 
+def kle_study(folder: Path, cells=(1, 2), centres=None) -> Path:
+    """A two-sample study whose prior names a modes file, as the large-lung run_uq.py writes them:
+    one mode on the cells ``cells``, whose midpoints are ``centres`` (by default those of ENDS)."""
+    inputs = {"block_id": np.array([1, 2, 2]), "v0": np.array([0.0, 1.0, 2.0])}
+    steps = [{"p_1": np.array([3.0, 2.0, 2.0])}]
+    path = write_samples(folder, [(inputs, steps), (inputs, steps)])
+    index = json.loads(path.read_text())
+    index["prior"] = {
+        "kernel": "squared_exponential",
+        "representation": "truncated_kle_nystroem",
+        "kle": {"num_modes": 1, "captured_variance_fraction": 0.9},
+        "kle_eigenvalues": [0.04],
+        "kle_modes_file": "kle_modes.npz",
+        "coefficient_names": ["xi_000"],
+    }
+    path.write_text(json.dumps(index))
+    cells = np.asarray(cells)
+    centres = ENDS[cells].mean(axis=1) if centres is None else centres
+    np.savez_compressed(folder / "kle_modes.npz", modes=np.array([[0.2], [0.3]]), centers=centres, terminal_cell_ids=cells)
+    return path
+
+
+def test_a_prior_that_names_a_modes_file_gives_the_modes_per_element(tmp_path):
+    study = load_study(kle_study(tmp_path))
+    modes = study["random_field_modes"]
+    assert modes.dims == ("entity", "coefficient")
+    np.testing.assert_array_equal(modes.values, [[np.nan], [0.2], [0.3]])  # NaN off the modes' cells
+    np.testing.assert_array_equal(study["xi"].values, [[0.5], [1.5]])
+    assert study.attrs["prior_kle_modes_file"] == "kle_modes.npz"
+    assert (study.attrs["prior_kle_num_modes"], study.attrs["prior_kle_captured_variance_fraction"]) == (1, 0.9)
+
+
+def test_modes_that_do_not_fit_the_mesh_are_refused(tmp_path):
+    with pytest.raises(ValueError, match="midpoints"):
+        load_study(kle_study(tmp_path / "moved", centres=ENDS[[1, 2]].mean(axis=1) + 0.5))
+    with pytest.raises(ValueError, match="cell ids"):
+        load_study(kle_study(tmp_path / "beyond", cells=(1, 3), centres=np.zeros((2, 3))))
+
+
 def test_same_order():
     assert match_cells(ENDS, ENDS.copy(), scale=2.0).tolist() == [0, 1, 2]
 
