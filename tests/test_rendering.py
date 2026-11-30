@@ -51,8 +51,21 @@ def renderers(window) -> list:
     return [collection.GetItemAsObject(k) for k in range(collection.GetNumberOfItems())]
 
 
+def props(window) -> list:
+    """Every prop of the window's renderers."""
+    found = []
+    for renderer in renderers(window):
+        collection = renderer.GetViewProps()
+        found += [collection.GetItemAsObject(k) for k in range(collection.GetNumberOfItems())]
+    return found
+
+
+def scene_shown(window) -> bool:
+    return any(prop.GetVisibility() for prop in props(window))
+
+
 class Render(NamedTuple):
-    """One still_render call: the view, the size asked for, and whether any renderer of its window was on."""
+    """One still_render call: the view, the size asked for, and whether any prop of its window was shown."""
 
     view: str
     size: list
@@ -66,19 +79,20 @@ class Encoder:
     every render but a view's first (vtkWebApplication waits for that one), the reply is stale and
     carries the image of the render before if no reply carried that one yet, else none. ``cached``
     answers as vtkWebApplication's cache does a request that did not invalidate it (trame-vtk's
-    second try for a stale image): no render, the image of the view's last one, not stale.
+    second try for a stale image): no render, the image of the view's last one, not stale. While
+    ``wrong``, every image is a pixel wider than the size asked for.
     """
 
     def __init__(self):
         self.renders: list[Render] = []
-        self.behind = self.cached = False
+        self.behind = self.cached = self.wrong = False
         self.error = None  # raised by every call while set
         self.last = {}  # view -> the image of its last render
         self.unsent = {}  # view -> the image of its last render, while no reply carried it
 
     def still_render(self, images, options) -> dict:
         view, size = str(options["view"]), list(options["size"])
-        self.renders.append(Render(view, size, any(r.GetDraw() for r in renderers(images.get_view(view)))))
+        self.renders.append(Render(view, size, scene_shown(images.get_view(view))))
         if self.error is not None:
             raise self.error
         if self.cached:
@@ -86,8 +100,9 @@ class Encoder:
             self.unsent.pop(view, None)
         else:
             stale = self.behind and view in self.last
-            image = self.unsent.pop(view, None) if stale else jpeg(*size)
-            self.last[view] = jpeg(*size)
+            drawn = jpeg(size[0] + self.wrong, size[1])
+            image = self.unsent.pop(view, None) if stale else drawn
+            self.last[view] = drawn
             if stale:
                 self.unsent[view] = self.last[view]
         return {"stale": stale, "image": image, "mtime": len(self.renders), "size": size}
@@ -111,7 +126,8 @@ def scene_page(server, scene):
 def serve(monkeypatch, name: str) -> SimpleNamespace:
     """A scene in its page, on a server whose protocols are set up as ``server.start()`` does.
 
-    ``rpc`` calls an RPC as wslink does, through the method of the protocol's class. ``renders``
+    ``rpc`` calls an RPC as wslink does, through the method of the protocol's class, and notes the
+    page (``client``) whose request it is where wslink notes it (``server._server``). ``renders``
     counts every render of the scene's window, ``published`` holds what the server publishes
     (topic, data). A stale image is tried again only when a test says so (``stale_again``).
     """
@@ -130,8 +146,10 @@ def serve(monkeypatch, name: str) -> SimpleNamespace:
                 methods[method.__dict__["_wslinkuris"][0]["uri"]] = (link, method)
     server.state.ready()
     server.controller.on_server_ready(**server.state.to_dict())
+    server._server = SimpleNamespace(last_active_client_id=None)  # wslink's web app, as trame keeps it
 
-    def rpc(uri: str, *args):
+    def rpc(uri: str, *args, client=None):
+        server._server.last_active_client_id = client  # as wslink notes it right before every RPC
         link, method = methods[uri]
         return method(link, *args)
 
@@ -161,39 +179,56 @@ class HiddenView:
     with its size (``ViewStream.render``).
     """
 
+    pages = 0
+
     def __init__(self, page, view=None):
         self.page = page
         self.view = view or page.view
         self.size = [-1, -1]
+        HiddenView.pages += 1
+        self.client = f"page {HiddenView.pages}"  # wslink's id of the page's connection
+
+    def rpc(self, uri: str, *args):
+        return self.page.rpc(uri, *args, client=self.client)
 
     def set_size(self, width, height) -> None:
         if [width, height] != self.size:
             self.size = [width, height]
-            self.page.rpc("viewport.image.push.original.size", self.view, width, height)
+            self.rpc("viewport.image.push.original.size", self.view, width, height)
+
+    def quality(self, quality, ratio) -> None:
+        self.rpc("viewport.image.push.quality", self.view, quality, ratio)
 
     def render(self) -> None:
-        self.page.rpc("viewport.image.push", {"view": self.view, "size": self.size})
+        self.rpc("viewport.image.push", {"view": self.view, "size": self.size})
+
+    def mount_steps(self, width, height) -> list:
+        """What the view sends from its setup to the image it then waits for, of width x height: one request a step."""
+        return [
+            lambda: self.rpc("viewport.image.push.observer.add", self.view),  # setup: createViewStream registers the view
+            lambda: self.set_size(400, 400),  # and gives its view stream 400 x 400
+            lambda: self.quality(5, 0.1),  # setQuality(viewId, 5, 0.1)
+            lambda: self.set_size(300, 300),  # the remote view's setViewStream: the size of its canvas view,
+            lambda: self.rpc("viewport.image.push.invalidate.cache", self.view),
+            self.render,
+            lambda: self.set_size(width, height),  # onMounted: setContainer and its resize(): the container's size,
+            self.render,  # and an image; measured again (rounded) after a tick, the size is the same
+            lambda: self.quality(100, 1),  # endInteraction(): the still quality and ratio,
+            self.render,  # and an image; the view waits for one of exactly width x height
+        ]
 
     def mount(self, width, height, meanwhile=None, ask=True) -> None:
-        """What the view sends from its setup to the image it then waits for, of width x height.
-
-        ``meanwhile`` runs once the view has sent its container's size; without ``ask``, the view's
-        last request (the image after its still quality) has not arrived yet.
+        """All of ``mount_steps``. ``meanwhile`` runs once the view has sent its container's size;
+        without ``ask``, the view's last request (the image after its still quality) has not arrived yet.
         """
-        rpc = self.page.rpc
-        rpc("viewport.image.push.observer.add", self.view)  # setup: createViewStream registers the view
-        self.set_size(400, 400)  # and gives its view stream 400 x 400
-        rpc("viewport.image.push.quality", self.view, 5, 0.1)  # setQuality(viewId, 5, 0.1)
-        self.set_size(300, 300)  # the remote view's setViewStream: the size of its canvas view,
-        rpc("viewport.image.push.invalidate.cache", self.view)
-        self.render()
-        self.set_size(width, height)  # onMounted: setContainer and its resize(): the container's size,
-        self.render()  # and an image; measured again (rounded) after a tick, the size is the same
+        steps = self.mount_steps(width, height)
+        for step in steps[:8]:
+            step()
         if meanwhile is not None:
             meanwhile()
-        rpc("viewport.image.push.quality", self.view, 100, 1)  # endInteraction(): the still quality and ratio,
+        steps[8]()
         if ask:
-            self.render()  # and an image; the view waits for one of exactly width x height
+            steps[9]()
 
     def resize(self, width, height) -> None:
         """Its container's ResizeObserver, once the view is connected."""
@@ -347,14 +382,104 @@ def test_an_image_of_an_earlier_size_from_the_cache_does_not_pay(page, images):
     assert fits(sent(page)[-1], [600, 400])
 
 
-def test_the_renderers_are_back_on_after_a_failed_image(page, images):
+def test_the_scene_is_shown_again_after_a_failed_image(page, images):
     window = page.scene.plotter.render_window
-    before = [r.GetDraw() for r in renderers(window)]
+    before = [prop.GetVisibility() for prop in props(window)]
     images.error = RuntimeError("no image")
     with pytest.raises(RuntimeError, match="no image"):
         HiddenView(page).mount(749, 672)
     assert images.renders == [Render(page.view, [749, 672], False)]
-    assert [r.GetDraw() for r in renderers(window)] == before
+    assert [prop.GetVisibility() for prop in props(window)] == before
+    assert page.image.tracking_views[page.view]["originalSize"] == [749, 672]  # the browser's size, back
+
+
+def test_another_pages_size_before_an_image_went_out_does_not_take_it_back(page, images):
+    first = HiddenView(page)
+    first.mount(1201, 801)  # page A is open
+    images.behind = True  # from now on a render's JPEG is ready only after its reply
+    second = HiddenView(page)
+    second.mount(749, 673)  # page B reloads: the reply to its image is stale and carries none
+    assert images.renders[1:] == [Render(page.view, [749, 673], False)]
+    assert not fits(sent(page)[-1], [749, 673])
+    first.set_size(1180, 790)  # within the 0.5 s, page A's container changes size
+    images.cached = True
+    stale_again(page)  # trame-vtk's second try for the stale image, from the cache
+    images.cached = False
+    assert images.renders[2:] == [Render(page.view, [749, 673], False)]  # at page B's size still
+    assert fits(sent(page)[-1], [749, 673])  # paid
+    first.render()
+    page.scene.update_view()
+    move_camera(page)
+    stale_again(page)
+    assert len(images.renders) == 3
+    assert page.image.tracking_views[page.view]["originalSize"] == [1180, 790]  # page A's size, kept
+
+
+def test_another_pages_setup_between_a_still_quality_and_its_request_does_not_take_it_back(page, images):
+    HiddenView(page).mount(1201, 801)  # a page is open
+    first = HiddenView(page)
+    first.mount(749, 672, ask=False)  # page A has sent its still quality; its image request is on its way
+    second = HiddenView(page)
+    second.set_size(400, 400)  # page B's setup lands in between: its image stream's size
+    second.quality(5, 0.1)  # and its setup quality
+    first.render()  # page A's image request
+    assert images.renders[1:] == [Render(page.view, [749, 672], False)]
+    assert fits(sent(page)[-1], [749, 672])
+    second.set_size(300, 300)  # page B goes on with its setup
+    second.rpc("viewport.image.push.invalidate.cache", page.view)
+    second.render()
+    second.set_size(600, 400)
+    second.render()
+    second.quality(100, 1)
+    second.render()
+    assert images.renders[1:] == [Render(page.view, [749, 672], False), Render(page.view, [600, 400], False)]
+    assert fits(sent(page)[-1], [600, 400])
+
+
+def test_two_pages_whose_requests_run_in_turns_both_get_their_image(page, images):
+    # wslink may run two pages' requests in turns (one waits for the other's reply to go out)
+    first, second = HiddenView(page), HiddenView(page)
+    for one, other in zip(first.mount_steps(749, 672), second.mount_steps(600, 400), strict=True):
+        one()
+        other()
+    assert [render.size for render in images.renders] == [[749, 672], [600, 400]]
+    assert [fits(reply, [749, 672]) for reply in sent(page)] == [True, False]
+    assert fits(sent(page)[-1], [600, 400])
+    page.scene.update_view()
+    assert len(images.renders) == 2
+
+
+def test_an_unrounded_size_is_owed_as_trame_vtk_rounds_it(page, images):
+    view = HiddenView(page)
+    view.mount(749, 673)
+    send(page.server.state, **{page.mode: True})  # server rendering
+    view.show(749.4, 672.6)  # its ResizeObserver sends the container's size unrounded
+    view.quality(100, 1)  # an interaction's end: its still quality
+    view.render()
+    assert fits(sent(page)[-1], [749, 673])  # trame-vtk renders int(size * ratio + 0.5): what was owed
+    count = len(images.renders)
+    send(page.server.state, **{page.mode: False})  # back to local rendering: nothing is left owed
+    page.scene.update_view()
+    move_camera(page)
+    assert len(images.renders) == count
+
+
+def test_a_size_the_server_cannot_render_is_not_owed(page, images):
+    HiddenView(page).mount(10, 10)  # a container of 10 px: still_render does not size the window to it
+    page.scene.update_view()
+    move_camera(page)
+    assert images.renders == []
+
+
+def test_an_image_that_never_comes_out_whole_is_dropped(page, images):
+    images.wrong = True  # every image comes out a pixel too wide: never the size owed
+    HiddenView(page).mount(749, 672)
+    for _ in range(10):
+        page.scene.update_view()
+    assert len(images.renders) == 6  # MAX_TRIES pushes, then no more
+    images.wrong = False
+    page.scene.update_view()
+    assert len(images.renders) == 6
 
 
 def test_switching_to_server_rendering_draws_images_of_the_size_shown(page, images):
@@ -418,13 +543,13 @@ def decoded(data: bytes, folder) -> np.ndarray:
     return np.asarray(image.active_scalars).reshape(height, width, -1)
 
 
-def test_vtk_renders_the_empty_images_with_every_renderer_skipped(monkeypatch, request, tmp_path):
+def test_vtk_renders_the_empty_images_in_the_scenes_background(monkeypatch, request, tmp_path):
     page = serve(monkeypatch, request.node.name)  # still_render as trame-vtk has it: VTK renders and encodes
     window = page.scene.plotter.render_window
-    draw = [r.GetDraw() for r in renderers(window)]
-    started = []
-    for renderer in renderers(window):
-        renderer.AddObserver("StartEvent", lambda *_: started.append(1))
+    shown = [prop.GetVisibility() for prop in props(window)]
+    assert any(shown)
+    rendered = []  # for every render of the window: whether any prop was shown
+    renderers(window)[0].AddObserver("StartEvent", lambda *_: rendered.append(scene_shown(window)))
 
     def last_sent(size) -> bool:  # whether the last image went out at that size, the image and the reply alike
         reply = sent(page)[-1]
@@ -434,7 +559,9 @@ def test_vtk_renders_the_empty_images_with_every_renderer_skipped(monkeypatch, r
     (reply,) = sent(page)
     assert last_sent([749, 672])  # the size the view waits for
     pixels = decoded(reply["image"], tmp_path)
-    assert len(np.unique(pixels.reshape(-1, pixels.shape[-1]), axis=0)) == 1  # one color: nothing of the scene
+    colors = np.unique(pixels.reshape(-1, pixels.shape[-1])[:, :3], axis=0)
+    assert len(colors) == 1  # one color: nothing of the scene,
+    np.testing.assert_allclose(colors[0], [0xFC, 0xFC, 0xFB], atol=3)  # its background (scene.BACKGROUND), not black
     # a second page: VTK's encoder is behind now, and its image may go out with trame-vtk's second try
     HiddenView(page).mount(600, 400)
     for _ in range(40):
@@ -448,7 +575,7 @@ def test_vtk_renders_the_empty_images_with_every_renderer_skipped(monkeypatch, r
     move_camera(page)
     stale_again(page)
     assert len(sent(page)) == count  # paid: no more images
-    assert started == []  # no renderer rendered
-    assert [r.GetDraw() for r in renderers(window)] == draw  # each renderer as it was
+    assert [prop.GetVisibility() for prop in props(window)] == shown  # each prop as it was
+    assert rendered and not any(rendered)  # each empty image: the window rendered with nothing shown
     send(page.server.state, **{page.mode: True})  # in server rendering, the scene is drawn
-    assert started
+    assert rendered[-1]
