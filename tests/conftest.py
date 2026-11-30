@@ -1,5 +1,6 @@
 """Trees and lobe masks for the tests: a branching airway tree of any depth, two ellipsoids as lobe
-masks, and NIfTI files written by hand after the NIfTI-1 standard; volumes for a study dataset."""
+masks, and NIfTI files written by hand after the NIfTI-1 standard; volumes and a random elasticity
+field for a study dataset."""
 
 import gzip
 import struct
@@ -21,6 +22,51 @@ def with_volumes(study: xr.Dataset) -> xr.Dataset:
     v_0 = np.broadcast_to(np.where(v0 > 0, v0, np.nan), (runs, steps, entities))
     growth = 1.0 + 0.01 * (np.arange(steps)[None, :, None] + 1) + 0.02 * np.arange(runs)[:, None, None]
     return study.assign(volume=(dims, v_0 * growth), v_0=(dims, v_0.copy()))
+
+
+FIELD_PRIOR = {  # the prior that random_field/run_uq.py records in study.json, as load_study keeps it
+    "prior_family": "lognormal",
+    "prior_kernel": "squared_exponential",
+    "prior_log_standard_deviation": 0.25,
+    "prior_correlation_length_mm": 18.0,
+}
+KLE_PRIOR = {  # what random_field_large/run_uq.py adds to it
+    "prior_representation": "truncated_kle_nystroem",
+    "prior_kle_modes_file": "kle_modes.npz",
+    "prior_kle_captured_variance_fraction": 0.99,
+}
+
+
+def with_random_field(study: xr.Dataset, xi, modes=None) -> xr.Dataset:
+    """A study dataset with the random elasticity field of the supplied run_uq.py scripts.
+
+    The samples' coefficients ``xi`` (realization, coefficient) and the prior, and elasticity_e as
+    the scripts write it into each sample's mesh: 6000 Pa exp(F ξ) on the terminal units (block_id
+    2), 0 on the airways. F is the Cholesky factor of the prior's covariance between the units'
+    centres, as random_field/run_uq.py computes it, or ``modes`` (unit, coefficient), which then
+    come as load_study gives a KLE's modes file (``random_field_modes``, NaN off the units).
+    """
+    xi = np.asarray(xi, dtype=float)
+    units = np.asarray(study["block_id"].values) == 2
+    attrs = dict(FIELD_PRIOR)
+    if modes is None:
+        centres = np.asarray(study["endpoints"].values, dtype=float)[units].mean(axis=1)
+        squared_distances = np.sum((centres[:, None, :] - centres[None, :, :]) ** 2, axis=-1)
+        factor = np.linalg.cholesky(0.25**2 * np.exp(-0.5 * squared_distances / 18.0**2))
+    else:
+        factor = np.asarray(modes, dtype=float)
+        attrs |= KLE_PRIOR
+    elasticity = np.tile(np.where(units, 6000.0, 0.0), (len(xi), 1))
+    elasticity[:, units] *= np.exp(xi @ factor.T)
+    study = study.assign_coords(coefficient=[f"xi_{i:03d}" for i in range(xi.shape[1])])
+    study = study.assign(xi=(("realization", "coefficient"), xi), elasticity_e=(("realization", "entity"), elasticity))
+    study["elasticity_e"].attrs["units"] = "Pa"
+    if modes is not None:
+        field = np.full((study.sizes["entity"], xi.shape[1]), np.nan)
+        field[units] = factor
+        study["random_field_modes"] = (("entity", "coefficient"), field)
+    study.attrs.update(attrs)
+    return study
 
 
 def binary_tree(depth: int, units: int = 1) -> pv.UnstructuredGrid:

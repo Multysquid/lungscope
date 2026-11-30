@@ -44,6 +44,14 @@ Public interface
   entity, NaN where it is not defined), the sample ids (``realizations``), its ``unit`` and its
   ``mean`` and ``std`` (the two ``InputQuantity``).
 - ``sampled_inputs(study)``: every input that differs between the samples, as ``SampledInput``.
+- ``field_factor(study)``: the factor F of the study's random field, log(E/E₀) = F ξ on the
+  terminal units (unit x coefficient), and what it is: the Cholesky factor of the prior's
+  squared-exponential covariance, or the KLE modes the study's modes file holds. None for another
+  prior.
+- ``reconstruct_field(study)``: each sample's field from its coefficients, as a
+  ``FieldReconstruction``: ``log_field`` and ``elasticity`` (realization x entity), ``nominal``
+  E₀ (from the sample files: E exp(-F ξ)), ``mismatch`` (the largest relative difference from the
+  files' elasticity_e) and ``method`` (what F is).
 - ``terminal_unit_centres(endpoints, reference_volume)``: midpoints of the elements with a
   positive reference volume, e.g. of an input mesh from ``data.read_input``.
 - ``fit_lobes(units, masks, world_from_index)``: the affine transform from the lobe masks' image
@@ -70,6 +78,11 @@ from lungscope.analysis.quantities import (
     terminal_units,
     time_quantities,
 )
+from lungscope.analysis.random_field import (
+    FieldReconstruction,
+    field_factor,
+    reconstruct_field,
+)
 from lungscope.analysis.statistics import (
     FieldSummary,
     Spread,
@@ -82,6 +95,7 @@ from lungscope.analysis.statistics import (
 )
 
 __all__ = [
+    "FieldReconstruction",
     "FieldSummary",
     "InputQuantity",
     "LobeFit",
@@ -92,6 +106,7 @@ __all__ = [
     "ensemble_mean",
     "expansion",
     "expansion_quantities",
+    "field_factor",
     "field_summary",
     "fit_lobes",
     "input_quantities",
@@ -100,6 +115,7 @@ __all__ = [
     "placeholders",
     "pressure_std",
     "quantile_range",
+    "reconstruct_field",
     "run_spread",
     "sampled_inputs",
     "symmetric_range",
