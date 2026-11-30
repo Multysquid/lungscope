@@ -89,6 +89,8 @@ from lungscope.views.updates import changes_only
 BACKGROUND = "#fcfcfb"
 DEFAULT_COLOR_BY = "generation"
 CONSTANT, CHANGING, UNCERTAIN = "Constant over time", "Changing over time", "Uncertain and changing over time"
+ONE_SAMPLE = "One sample, changing over time"  # the "Color by" group of one run's values (see set_run)
+RUN_FIELDS_KEPT = 4  # the fields of so many (coloring, sample) pairs are kept, for going back and forth
 DRAG = 5  # pixels: a pointer that moved further between press and release rotated the view
 POINTER_IN_VIEW = (  # where a pointer event is in the view: CSS pixels from its top left, the view's size, and
     # the device pixels per CSS pixel (the event's view is the window)
@@ -141,6 +143,11 @@ class LungScene:
     range (``dynamic``, see ``set_dynamic``): a quantity over time takes the color range of the
     shown time step. ``legend`` is the legend of what is shown.
 
+    Each quantity over time that is a mean over the runs and carries every run's values also gives
+    a "One sample" choice, "<name> (sample)" for "<name> (mean)" (``runs``): the values of one run,
+    ``run_pick`` (its position; see ``set_run``), drawn like the mean. ``samples`` are the runs'
+    sample ids, for the legend ("sample 3"); by default their positions.
+
     ``inputs`` are the inputs that differ between the samples (from a study), which the input
     mode shows (``show_input``). They are no "Color by" choices: a mesh array of the same name,
     such as the mean radius the tree is drawn with, is no choice there. The dynamic range is set
@@ -155,6 +162,7 @@ class LungScene:
         lung: pv.PolyData | None = None,
         overview: bool | None = None,
         inputs: Sequence[SampledInput] = (),
+        samples: Sequence[int] | np.ndarray | None = None,
     ) -> None:
         self.mesh = mesh
         self.times = np.zeros(0) if times is None else np.asarray(times, dtype=float)
@@ -164,14 +172,22 @@ class LungScene:
         self.fields = {q.name: _field(q, self.units) for q in quantities} if over_time else {}
         # the quantities that carry every run's values, for the plot of one element
         self.charted = {q.name: q for q in quantities if q.members is not None} if over_time else {}
+        # the "One sample" choices: one run of a mean that carries every run's values
+        self.runs = {_one_sample(name): q for name, q in self.charted.items() if not q.uncertain}
+        count = next((len(q.members) for q in self.runs.values()), 0)
+        self.samples = np.arange(count) if samples is None else np.asarray(samples)
+        self.run_pick = 0  # the run the "One sample" choices show, by its position
+        self._run_fields = {}  # their fields, by (choice, position): the last RUN_FIELDS_KEPT
+        self._run_ranges = {}  # their whole color range over all runs, by choice
         self.inputs = {sampled.name: sampled for sampled in inputs}
         self._input_colors = {name: _input_colors(sampled, self.units) for name, sampled in self.inputs.items()}
         constant = [name for name in color_options(mesh) if name not in self.inputs]
-        self.options = [*constant, *self.fields]
+        self.options = [*constant, *self.fields, *self.runs]
         self.groups = [{"title": CONSTANT, "items": constant}]  # the "Color by" choices, by group
         if over_time:
             self.groups += [
                 {"title": CHANGING, "items": [q.name for q in quantities if not q.uncertain]},
+                {"title": ONE_SAMPLE, "items": list(self.runs)},
                 {"title": UNCERTAIN, "items": [q.name for q in quantities if q.uncertain]},
             ]
         if overview is None:
@@ -249,7 +265,7 @@ class LungScene:
         """
         self._over = "time"
         self.color_by = name
-        self._field = self.fields.get(name)
+        self._field = self._run_field(name) if name in self.runs else self.fields.get(name)
         self._spec = None if self._field is not None else color_spec(self.mesh, name)
         self._window = None
         self._table = None
@@ -263,6 +279,54 @@ class LungScene:
             self._paint_values()
         self._update()
         return self.legend
+
+    def set_run(self, position: int) -> dict | None:
+        """Pick the run that the "One sample" choices show, by its position among the samples.
+
+        Returns the legend where such a choice is shown, else None: the pick waits for the next
+        one. Another run is drawn as another time step is: the value window stays.
+        """
+        self.run_pick = min(max(int(position), 0), max(len(self.samples) - 1, 0))
+        if self._over != "time" or self.color_by not in self.runs:
+            return None
+        self._field = self._run_field(self.color_by)
+        self._paint_values()
+        self._update()
+        return self.legend
+
+    def _run_field(self, name: str) -> EndField:
+        """The field of a "One sample" choice for the picked run; the last RUN_FIELDS_KEPT are kept.
+
+        Its whole color range is that of all runs (``_run_range``): the slider of the value window
+        spans the same values for every run, and without the dynamic range a color means the same
+        value in every run. With it, the colors span the shown run's values at the shown step.
+        """
+        key = (name, self.run_pick)
+        if key not in self._run_fields:
+            quantity = self.runs[name]
+            start, end = quantity.run(self.run_pick)
+            unit = f" [{quantity.unit}]" if quantity.unit else ""
+            label = f"{quantity.member_label}{unit}, sample {int(self.samples[self.run_pick])}"
+            field = _end_field(label, start, end, self.units, quantity.signed, unit=quantity.unit)
+            lo, hi, log_from = self._run_range(name)
+            if len(self._run_fields) >= RUN_FIELDS_KEPT:
+                self._run_fields.pop(next(iter(self._run_fields)))  # the oldest
+            self._run_fields[key] = replace(field, lo=lo, hi=hi, log_from=log_from)
+        return self._run_fields[key]
+
+    def _run_range(self, name: str) -> tuple:
+        """The whole color range of a "One sample" choice over all runs, once: from the lowest to the
+        highest end of the runs' own ranges (each between the quantiles RANGE_QUANTILES)."""
+        if name not in self._run_ranges:
+            quantity = self.runs[name]
+            fields = [_end_field("", *quantity.run(k), self.units, quantity.signed) for k in range(len(self.samples))]
+            logs = [field.log_from for field in fields if field.log_from is not None]
+            self._run_ranges[name] = (
+                float(np.nanmin([field.lo for field in fields])),
+                float(np.nanmax([field.hi for field in fields])),
+                min(logs) if logs else None,
+            )
+        return self._run_ranges[name]
 
     def show_input(self, name: str, pick) -> dict | None:
         """Color the tree by an input that differs between the samples (``inputs``); returns its legend.
@@ -695,6 +759,11 @@ def _view_point(at) -> tuple[float, float, float, float, float] | None:
         return None
     x, y, width, height, ratio = values
     return (x, y, width, height, ratio) if width > 0 and height > 0 and ratio > 0 else None
+
+
+def _one_sample(name: str) -> str:
+    """The "One sample" choice of a mean: "pressure (sample)" for "pressure (mean)"."""
+    return f"{name.removesuffix(' (mean)')} (sample)"
 
 
 def _field(quantity: TimeQuantity, units: np.ndarray) -> EndField:

@@ -338,6 +338,21 @@ def test_the_input_mode_shows_the_field_rebuilt_from_xi_and_says_how():
     assert state.input_note.startswith("Rebuilt from ξ")
 
 
+def test_the_input_mode_and_the_one_sample_colorings_share_the_picked_sample():
+    server, scene, _ = input_viewer("test_shared_pick")
+    state = server.state
+    send(state, mode="input", input_pick=1)
+    assert state.run_pick == 1 and scene.run_pick == 1
+    send(state, input_pick=MEAN)  # the mean over the samples leaves the run
+    assert state.run_pick == 1
+    send(state, mode="output", color_by="pressure (sample)")
+    assert state.legend["title"] == "pressure [Pa], sample 1"
+    send(state, run_pick=0)
+    assert state.input_pick == 0
+    send(state, mode="input")
+    assert state.legend["title"] == "elasticity_e [Pa], sample 0"
+
+
 def test_a_study_without_inputs_that_differ_has_no_input_mode():
     server, _, layout = viewer("test_no_input_mode")
     assert server.state.has_inputs is False

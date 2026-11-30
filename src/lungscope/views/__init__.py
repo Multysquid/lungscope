@@ -11,9 +11,10 @@ Public interface
 - ``lobe_surface(masks, mesh_from_index)``: the lung from lobe masks (boolean, indexed i, j, k),
   one smoothed surface per lobe, placed by a 4 x 4 matrix per mask (mesh coordinates of a voxel
   centre); None if the masks are empty.
-- ``LungScene(mesh, times=None, quantities=(), lung=None, overview=None)``: the 3D scene: airway
-  and terminal-unit tubes, joint spheres, and the translucent lung with its lobes around them:
-  ``lung`` (e.g. from ``lobe_surface``), or else an illustrative lung fitted around the tree.
+- ``LungScene(mesh, times=None, quantities=(), lung=None, overview=None, inputs=(), samples=None)``:
+  the 3D scene: airway and terminal-unit tubes, joint spheres, and the translucent lung with its
+  lobes around them: ``lung`` (e.g. from ``lobe_surface``), or else an illustrative lung fitted
+  around the tree.
   A tree of more than 2,000 elements is drawn as an overview instead: tubes for the 1,024
   thickest airways, lines for the other airways and dots for the terminal units (``overview``
   True or False decides for any tree). The camera starts in front, framed on all that is drawn;
@@ -24,6 +25,11 @@ Public interface
   - The coloring: ``options`` and ``groups`` are the "Color by" choices; ``show(name)`` colors
     by one of them and returns its legend; ``color_by`` and ``legend`` are the current ones;
     ``changes_over_time`` tells whether the coloring follows the time step.
+  - One sample: ``runs`` are the "One sample" choices, "<name> (sample)" for each mean over the
+    runs that carries every run's values, by name (the ``TimeQuantity``); they show the run
+    ``run_pick`` (a position; ``samples`` are the sample ids). ``set_run(position)`` picks
+    another and returns the new legend where such a choice is shown, else None; the value
+    window stays.
   - ``paint(step)`` draws a time step; ``set_units_visible`` and ``set_lung_visible`` toggle
     parts; ``element_at(event, at)`` tells which element a click hits (``at``: where the
     pointer was in the view). The overview's lines and dots are picked within a few pixels.
