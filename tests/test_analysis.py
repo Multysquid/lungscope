@@ -1,7 +1,10 @@
 """The analysis runs on a small synthetic dataset, without any files."""
 
+import warnings
+
 import numpy as np
 import xarray as xr
+from conftest import with_volumes
 
 from lungscope import analysis
 
@@ -190,6 +193,48 @@ def test_run_spread():
     assert np.isnan([spread.mean[2], spread.std[2], spread.lo[2], spread.hi[2]]).all()
 
 
+def test_expansion_is_volume_over_reference_volume_on_the_terminal_units():
+    study = with_volumes(synthetic_study())
+    ratio = analysis.expansion(study)
+    assert ratio.dims == ("realization", "time", "entity")
+    expected = 1.0 + 0.01 * (np.arange(4)[None, :] + 1) + 0.02 * np.arange(3)[:, None]  # (run, step)
+    np.testing.assert_allclose(ratio.values[..., 2], expected)
+    assert np.isnan(ratio.values[..., :2]).all()  # the airways have no volume
+    # without 4C's v_0, the input's v0, whose placeholder zeros on the airways are no volume
+    np.testing.assert_allclose(analysis.expansion(study.drop_vars("v_0")).values, ratio.values)
+    assert analysis.expansion(synthetic_study()) is None
+
+
+def test_expansion_takes_each_runs_reference_volume():
+    study = with_volumes(synthetic_study())
+    volume, v_0 = study["volume"].values.copy(), study["v_0"].values.copy()
+    volume[1] *= 2.0  # run 1's unit is twice as large, and so is its reference volume
+    v_0[1] *= 2.0
+    dims = ("realization", "time", "entity")
+    doubled = study.assign(volume=(dims, volume), v_0=(dims, v_0))
+    np.testing.assert_allclose(analysis.expansion(doubled).values, analysis.expansion(study).values)
+
+
+def test_expansion_quantities():
+    study = with_volumes(synthetic_study())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no warning for the airways, where no run has a value
+        mean, std = analysis.expansion_quantities(study)
+    assert (mean.name, std.name) == ("expansion (mean)", "expansion (std)")
+    assert not mean.uncertain and std.uncertain and not mean.signed
+    np.testing.assert_allclose(mean.start[:, 2], 1.0 + 0.01 * (np.arange(4) + 1) + 0.02)  # mean of 3 runs
+    np.testing.assert_array_equal(mean.end, mean.start)  # a quantity of the whole terminal unit
+    np.testing.assert_allclose(std.start[:, 2], 0.02)  # the runs are 0.02 apart: ddof = 1
+    np.testing.assert_array_equal(std.end, std.start)
+    assert np.isnan(mean.start[:, :2]).all() and np.isnan(std.start[:, :2]).all()
+    np.testing.assert_allclose(mean.members, analysis.expansion(study).values)
+    assert std.members is mean.members  # one array for both
+    assert mean.label == "expansion V/V₀, mean of 3 samples"
+    assert std.label == "expansion V/V₀ standard deviation, 3 samples"
+    assert mean.member_label == "expansion V/V₀" and mean.unit == ""
+    assert analysis.expansion_quantities(synthetic_study()) == []
+
+
 def test_time_quantities():
     quantities = analysis.time_quantities(synthetic_study())
     names = [quantity.name for quantity in quantities]
@@ -197,3 +242,15 @@ def test_time_quantities():
     assert [quantity.uncertain for quantity in quantities] == [False, False, True]
     assert all(quantity.members.shape == (3, 4, 3) for quantity in quantities)
     assert analysis.time_quantities(synthetic_study().drop_vars("p_2")) == []
+    # with the volumes 4C writes, the expansion follows the pressures
+    study = with_volumes(synthetic_study())
+    names = [quantity.name for quantity in analysis.time_quantities(study)]
+    assert names == [
+        "pressure (mean)",
+        "pressure differential (mean)",
+        "pressure (std)",
+        "expansion (mean)",
+        "expansion (std)",
+    ]
+    names = [quantity.name for quantity in analysis.time_quantities(study.drop_vars(["p_1", "p_2"]))]
+    assert names == ["expansion (mean)", "expansion (std)"]

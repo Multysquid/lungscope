@@ -1,5 +1,5 @@
 """Trees and lobe masks for the tests: a branching airway tree of any depth, two ellipsoids as lobe
-masks, and NIfTI files written by hand after the NIfTI-1 standard."""
+masks, and NIfTI files written by hand after the NIfTI-1 standard; volumes for a study dataset."""
 
 import gzip
 import struct
@@ -8,6 +8,19 @@ from pathlib import Path
 import numpy as np
 import pytest
 import pyvista as pv
+import xarray as xr
+
+
+def with_volumes(study: xr.Dataset) -> xr.Dataset:
+    """A study dataset with the volumes 4C writes: ``volume`` and ``v_0`` on the terminal units (the
+    entities with v0 > 0), NaN on the airways. Run r's units are at 1 + 0.01 (t + 1) + 0.02 r times
+    their reference volume at time step t."""
+    dims = ("realization", "time", "entity")
+    runs, steps, entities = (study.sizes[dim] for dim in dims)
+    v0 = np.asarray(study["v0"].values, dtype=float)
+    v_0 = np.broadcast_to(np.where(v0 > 0, v0, np.nan), (runs, steps, entities))
+    growth = 1.0 + 0.01 * (np.arange(steps)[None, :, None] + 1) + 0.02 * np.arange(runs)[:, None, None]
+    return study.assign(volume=(dims, v_0 * growth), v_0=(dims, v_0.copy()))
 
 
 def binary_tree(depth: int, units: int = 1) -> pv.UnstructuredGrid:

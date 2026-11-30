@@ -22,10 +22,15 @@ Public interface
   ``start`` and ``end`` are arrays of shape (time, entity), NaN where the quantity is not
   defined; ``signed`` says it takes both signs, ``uncertain`` that it is a spread, not a mean.
   ``members`` holds every run's value per element (realization, time, entity), described by
-  ``member_label``, ``member_note`` (where on the element) and ``unit``.
+  ``member_label``, ``member_note`` (e.g. where on the element) and ``unit``.
 - ``mean_pressure(study)``, ``mean_pressure_differential(study)``: means over the realizations.
 - ``pressure_std(study)``: standard deviation of the pressure over the realizations (ddof = 1).
-- ``time_quantities(study)``: all quantities that can be shown over time, in display order.
+- ``expansion(study)``: each run's expansion V/V₀ of every element (realization, time, entity):
+  a terminal unit's volume over its reference volume; NaN on the airways; None without volumes.
+- ``expansion_quantities(study)``: "expansion (mean)" and "expansion (std)" (ddof = 1) over the
+  realizations, with every run's expansion as members; an empty list without volumes.
+- ``time_quantities(study)``: all quantities that can be shown over time, in display order: the
+  pressures, then the expansion.
 - ``placeholders(values, blocks)``: the elements for which an input array has no meaning: NaN in
   any sample, and placeholder zeros (an element type of ``blocks`` that is zero everywhere while
   another type is not, e.g. ``radius`` on terminal units).
@@ -54,6 +59,8 @@ from lungscope.analysis.quantities import (
     SampledInput,
     TimeQuantity,
     element_values,
+    expansion,
+    expansion_quantities,
     input_quantities,
     mean_pressure,
     mean_pressure_differential,
@@ -83,6 +90,8 @@ __all__ = [
     "TimeQuantity",
     "element_values",
     "ensemble_mean",
+    "expansion",
+    "expansion_quantities",
     "field_summary",
     "fit_lobes",
     "input_quantities",
