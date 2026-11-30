@@ -22,7 +22,9 @@ Public interface
   ``start`` and ``end`` are arrays of shape (time, entity), NaN where the quantity is not
   defined; ``signed`` says it takes both signs, ``uncertain`` that it is a spread, not a mean.
   ``members`` holds every run's value per element (realization, time, entity), described by
-  ``member_label``, ``member_note`` (e.g. where on the element) and ``unit``.
+  ``member_label``, ``member_note`` (e.g. where on the element) and ``unit``. ``run(position)``
+  gives one run's values at both ends, (time, entity) each: from ``member_ends`` (each run's
+  values at both ends, for the pressure) where the quantity has them, else from ``members``.
 - ``mean_pressure(study)``, ``mean_pressure_differential(study)``: means over the realizations.
 - ``pressure_std(study)``: standard deviation of the pressure over the realizations (ddof = 1).
 - ``expansion(study)``: each run's expansion V/V₀ of every element (realization, time, entity):

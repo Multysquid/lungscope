@@ -4,8 +4,9 @@ A ``TimeQuantity`` is a value per element and output time, known at both ends of
 a quantity of the whole element both ends hold the same value. An ``InputQuantity`` is a value per
 element that does not change over time: the mean or the spread of an input that differs between
 the samples. NaN marks elements for which a quantity is not defined. Each quantity also carries
-every run's value per element (``members``) for per-element plots. There are no colors here: the
-views decide how to draw them.
+every run's value per element (``members``) for per-element plots, and a ``TimeQuantity`` gives
+one run's values at both element ends (``run``), to be drawn like its mean. There are no colors
+here: the views decide how to draw them.
 
 The pressures are known at both ends of every element. The expansion V/V₀ of a terminal unit,
 its volume over its reference volume, is a quantity of the whole unit; airways have none.
@@ -43,6 +44,20 @@ class TimeQuantity:
     member_label: str = ""  # what ``members`` holds, e.g. "pressure"
     member_note: str = ""  # a note under their plot: where on an element they are taken, or what they are
     unit: str = ""
+    # each run's values at both element ends, two arrays (realization, time, entity), where ``members``
+    # hold one value per element instead (the pressure: the middle of an airway)
+    member_ends: tuple[np.ndarray, np.ndarray] | None = None
+
+    def run(self, position: int) -> tuple[np.ndarray, np.ndarray]:
+        """One run's values at both element ends, (time, entity) each, the run by its position in
+        ``members``: from ``member_ends`` where the quantity has them, else its members, which are
+        then a value of the whole element (the pressure differential, the expansion)."""
+        if self.member_ends is not None:
+            return self.member_ends[0][position], self.member_ends[1][position]
+        if self.members is None:
+            raise ValueError(f"{self.name} has no values per run")
+        values = self.members[position]
+        return values, values
 
 
 @dataclass(frozen=True)
@@ -254,6 +269,7 @@ def mean_pressure(study: xr.Dataset) -> TimeQuantity:
         member_label="pressure",
         member_note=ELEMENT_VALUE_NOTE,
         unit=unit,
+        member_ends=(np.asarray(study["p_1"].values), np.asarray(study["p_2"].values)),
     )
 
 

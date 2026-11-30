@@ -3,6 +3,7 @@
 import warnings
 
 import numpy as np
+import pytest
 import xarray as xr
 from conftest import with_volumes
 
@@ -147,6 +148,21 @@ def test_mean_pressure():
     np.testing.assert_allclose(quantity.end, study["p_2"].mean("realization"))
     assert "[Pa]" in quantity.label
     assert "3 samples" in quantity.label
+
+
+def test_one_runs_values_at_both_ends():
+    study = synthetic_study()
+    pressure = analysis.mean_pressure(study)
+    start, end = pressure.run(1)  # the pressure: each run's p_1 and p_2
+    np.testing.assert_array_equal(start, study["p_1"].values[1])
+    np.testing.assert_array_equal(end, study["p_2"].values[1])
+    differential = analysis.mean_pressure_differential(study)
+    start, end = differential.run(2)  # a value of the whole element: its members, at both ends
+    assert start is end
+    np.testing.assert_array_equal(start, differential.members[2])
+    spreadless = analysis.TimeQuantity("x", "x", pressure.start, pressure.end)
+    with pytest.raises(ValueError, match="no values per run"):
+        spreadless.run(0)
 
 
 def test_mean_pressure_differential():
