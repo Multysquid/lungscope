@@ -303,6 +303,7 @@ def test_the_popup_follows_the_mode_and_the_sample():
     send(state, mode="input")
     click(server, THROUGH_UNIT_3)
     assert (state.pick["title"], state.pick["subtitle"]) == ("Terminal unit 3", "elasticity_e [Pa] in 2 samples")
+    assert state.pick["runs"] is False  # no band toggle and no histogram: an input has no runs over time
     assert state.pick["readout"]["items"][0] == {"label": "sample 0", "value": "5000 Pa"}
     marker = state.pick_chart["data"][-1]
     assert (marker["x"], marker["y"]) == ([0], [5000.0])
@@ -314,6 +315,7 @@ def test_the_popup_follows_the_mode_and_the_sample():
     assert state.pick["missing"] == "The elasticity_e is not defined for this element."
     send(state, mode="output")
     assert state.pick["subtitle"] == "pressure [Pa] of 2 runs"  # the output mode's popup of the same airway
+    assert state.pick["runs"] is True
     assert state.pick["readout"]["time"] == "t = 0.10 s"
 
 

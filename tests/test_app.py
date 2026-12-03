@@ -16,7 +16,7 @@ from trame.app import get_server
 
 from lungscope.analysis import time_quantities
 from lungscope.app import build_starter, build_viewer, main
-from lungscope.views import LungScene, entity_mesh, figure_at, run_chart
+from lungscope.views import LungScene, entity_mesh, figure_at, histogram_at, run_chart
 from lungscope.views.coloring import (
     FIELD_ARRAY,
     end_field_values,
@@ -155,8 +155,12 @@ def test_viewer_page():
     assert state.color_groups[3]["items"] == ["pressure (std)"]
     assert state.pick_modes == ["click"]
     assert state.pick is None
+    assert (state.pick_bands, state.pick_band) == (["min–max", "quantiles"], "min–max")
     page = layout.html
-    for part in ("Color by", "Terminal units", "pick_chart", "t = {{ times[time_index].toFixed(2) }} s"):
+    for part in (
+        "Color by", "Terminal units", "pick_chart", "pick_histogram", "band in pick_bands",
+        "t = {{ times[time_index].toFixed(2) }} s",
+    ):
         assert part in page
     assert "vtk-remote-local-view" in page  # the 3D view
     view_id = re.search(r'viewId="([^"]+)"', page).group(1)
@@ -234,6 +238,31 @@ def test_popup_follows_the_click_the_time_step_and_the_coloring():
 
     send(state, pick=None, pick_element=None)  # the × button
     assert state.pick is None
+
+
+def test_the_popup_toggles_its_band_and_shows_a_histogram_of_the_time_step():
+    server, scene, _ = viewer("test_popup_band")
+    state = server.state
+    click(server, THROUGH_AIRWAY_1)
+    assert state.pick["runs"] is True
+    assert {"min–max", "mean"} <= {trace.get("name") for trace in state.pick_chart["data"]}
+    assert sum(state.pick_histogram["data"][0]["x"]) == 2  # both runs of tiny_study
+    assert state.pick_histogram["layout"]["annotations"][0]["text"] == "at t = 0.10 s"
+
+    send(state, pick_band="quantiles")
+    pressure = scene.charted["pressure (mean)"]
+    chart = run_chart(scene.times, pressure.members[:, :, 1], "pressure", "Pa", revision="x", band="quantiles")
+    assert [trace["y"] for trace in state.pick_chart["data"]] == [trace["y"] for trace in figure_at(chart, 0)["data"]]
+    assert [item["label"] for item in state.pick["readout"]["items"]] == ["median", "25–75 %", "5–95 %"]
+    send(state, time_index=2)  # the histogram follows the time step
+    assert state.pick_histogram == histogram_at(chart, 2)
+    assert state.pick_histogram["layout"]["annotations"][0]["text"] == "at t = 0.30 s"
+
+    send(state, color_by="pressure (sample)", run_pick=1)  # the run the view shows is marked in it
+    assert state.pick_histogram["data"][-1]["name"] == "sample 1"
+    send(state, pick_band="no such band")  # e.g. from the page of an older app: the default
+    assert state.pick_band == "min–max"
+    assert [item["label"] for item in state.pick["readout"]["items"]] == ["sample 1", "mean", "std", "min–max"]
 
 
 def test_one_sample_colorings_show_the_run_that_the_time_bar_picks():

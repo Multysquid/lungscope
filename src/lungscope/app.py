@@ -17,7 +17,10 @@ builds the trame layout and coordinates the selections between the views: the co
 ("Color by"), the time step (time bar and playback), the value window and the dynamic range (the
 legend's slider and switch) and the clicked element, whose runs a popup plots. The "One sample"
 colorings show one run's values, which a sample picker in the time bar steps through. A click opens the popup with the quantity shown, or the pressure while the coloring does
-not change over time; the popup follows the time step and the coloring until it is closed.
+not change over time; the popup follows the time step and the coloring until it is closed. It
+draws a band around the runs, min–max around the mean or quantile ranges around the median (a
+toggle in its corner offers each band of ``analysis.BANDS``), and beside the plot a histogram of
+the runs' values at the time step.
 
 A study whose inputs differ between the samples (such as a random elasticity field) gets an
 Input/Output mode switch in the top left corner. The output mode is the viewer described above.
@@ -41,7 +44,7 @@ from trame.ui.vuetify3 import SinglePageLayout, SinglePageWithDrawerLayout
 from trame.widgets import html
 from trame.widgets import vuetify3 as v3
 
-from lungscope.analysis import SampledInput, fit_lobes, sampled_inputs, terminal_unit_centres, time_quantities
+from lungscope.analysis import BANDS, SampledInput, fit_lobes, sampled_inputs, terminal_unit_centres, time_quantities
 from lungscope.data import load_lobes, load_mesh, load_study, read_input, save_lobe_transform
 from lungscope.views import (
     MEAN,
@@ -55,6 +58,7 @@ from lungscope.views import (
     element_title,
     entity_mesh,
     figure_at,
+    histogram_at,
     lobe_surface,
     run_chart,
     run_readout,
@@ -69,6 +73,7 @@ INK = "#52514e"
 MUTED = "#898781"
 DRAWER_WIDTH = 260
 POPUP_WIDTH = 480
+HISTOGRAM_WIDTH = 240  # beside the plot of the runs, which widens the popup by as much
 CHART_HEIGHT = 340
 SAMPLE_PANEL_HEIGHT = 210  # the input mode's bottom panel, in place of the time bar
 MODE_TIP = "Input/Output mode: the model's inputs, one sample at a time, or its outputs over time"
@@ -205,8 +210,9 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     whether the colors span the values drawn now, e.g. the shown time step's, or the whole range
     (``dynamic_range``, the legend's switch), the time step (``time_index``, with ``play`` and
     ``speed``), the visible parts (``show_units``, ``show_lung``) and the clicked element
-    (``pick_element``, None while the popup is closed). Each change redraws the views it concerns.
-    A new coloring opens the value window to its whole range.
+    (``pick_element``, None while the popup is closed), with the band its plot draws around the
+    runs (``pick_band``, one of ``pick_bands``). Each change redraws the views it concerns. A new
+    coloring opens the value window to its whole range.
 
     The mode (``mode``: "output", or "input" where the scene has inputs that differ between the
     samples) decides what is shown. The input mode shows one input (``input_by``) and of it one
@@ -239,8 +245,11 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     state.has_units = state.show_units = scene.has_units
     state.has_lung = state.show_lung = scene.has_lung
     state.pick_element = None  # the element the popup shows, None while it is closed
-    state.pick = None  # the popup's text: title, subtitle, note, readout, missing
+    state.pick = None  # the popup's text: title, subtitle, note, readout, missing; runs: an output's runs
     state.pick_chart = {"data": [], "layout": {}}  # its Plotly figure
+    state.pick_bands = list(BANDS)  # the bands it offers around the runs: "min–max", "quantiles"
+    state.pick_band = state.pick_bands[0]  # the band it draws
+    state.pick_histogram = {"data": [], "layout": {}}  # the histogram of the runs at the time step
     state.pick_modes = ["click"] if charted or inputs else []
     state.pick_from = [0, 0]  # where the pointer went down in the 3D view
     state.pick_moved = False  # whether it moved from there before it came up (a drag)
@@ -293,14 +302,16 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
             update_input_popup(element)
             return
         quantity = charted.get(state.color_by) or scene.runs.get(state.color_by) or next(iter(charted.values()))
-        if popup["key"] != (element, quantity.name):
-            popup["key"] = (element, quantity.name)
+        band = state.pick_band if state.pick_band in BANDS else state.pick_bands[0]
+        if popup["key"] != (element, quantity.name, band):
+            popup["key"] = (element, quantity.name, band)
             popup["chart"] = run_chart(
                 times,
                 quantity.members[:, :, element],
                 quantity.member_label,
                 quantity.unit,
-                revision=f"{element}/{quantity.name}",
+                revision=f"{element}/{quantity.name}",  # another band keeps the reader's zoom
+                band=band,
             )
         chart, step = popup["chart"], int(state.time_index)
         run, name = None, ""  # the run the 3D view shows, drawn bold
@@ -313,9 +324,11 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
             "note": quantity.member_note,
             "readout": run_readout(chart, step, run, name) if chart else None,
             "missing": "" if chart else f"The {quantity.member_label} is not defined for this element.",
+            "runs": True,  # the band toggle and the histogram
         }
         if chart:
             state.pick_chart = figure_at(chart, step, run, name)
+            state.pick_histogram = histogram_at(chart, step, run, name)
 
     def update_input_popup(element: int) -> None:
         """The popup in the input mode: the element's value of the shown input in every sample."""
@@ -337,6 +350,7 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
             "note": "",
             "readout": sample_readout(chart, pick) if chart else None,
             "missing": "" if chart else f"The {sampled.name} is not defined for this element.",
+            "runs": False,
         }
         if chart:
             state.pick_chart = sample_figure_at(chart, pick)
@@ -365,6 +379,13 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
     @state.change("pick_element")
     def on_pick_element(**_):
         update_popup()
+
+    @state.change("pick_band")
+    def on_pick_band(pick_band, **_):
+        if pick_band not in BANDS:  # e.g. from a page of an older app: the default
+            state.pick_band = state.pick_bands[0]
+        if state.pick_element is not None and not in_input_mode():
+            update_popup()
 
     @state.change("color_by")
     def on_color_by(color_by, **_):
@@ -727,20 +748,22 @@ def _time_bar(count: int) -> None:
 def _popup() -> None:
     """Floating card, top right: every run of the shown quantity at the clicked element.
 
-    It shows state.pick (text) and state.pick_chart (Plotly figure); × closes it.
+    It shows state.pick (text) and state.pick_chart (Plotly figure); × closes it. For an output's
+    runs (``pick.runs``) a toggle picks the band around them (``pick_band``), and the histogram of
+    their values at the time step (``pick_histogram``) stands beside the plot, in a card as much
+    wider.
     """
-    with v3.VCard(
-        v_if="pick",
-        elevation=3,
-        style=(
-            f"position: absolute; top: 16px; right: 16px; z-index: 2; width: {POPUP_WIDTH}px; "
-            "max-width: calc(100% - 32px)"
-        ),
-    ):
+    width = f"pick.runs ? {POPUP_WIDTH + HISTOGRAM_WIDTH} : {POPUP_WIDTH}"  # a JavaScript expression
+    style = (
+        f"`position: absolute; top: 16px; right: 16px; z-index: 2; width: ${{{width}}}px; "
+        "max-width: calc(100% - 32px)`"
+    )
+    with v3.VCard(v_if="pick", elevation=3, style=(style,)):
         with html.Div(classes="d-flex align-start pl-4 pr-1 pt-2"):
             with html.Div(classes="flex-grow-1 pt-1"):
                 html.Div("{{ pick.title }}", classes="text-subtitle-1 font-weight-medium")
                 html.Div("{{ pick.subtitle }}", classes="text-body-2", style=f"color: {INK}")
+            _band_toggle()
             v3.VBtn(
                 icon="mdi-close",
                 size="small",
@@ -750,7 +773,11 @@ def _popup() -> None:
             )
         html.Div("{{ pick.missing }}", v_if="pick.missing", classes="text-body-2 px-4 pt-4 pb-6")
         with html.Div(v_else=True, classes="px-2 pb-3"):
-            add_run_chart("pick_chart", CHART_HEIGHT)
+            with html.Div(classes="d-flex"):
+                with html.Div(style="flex: 1 1 0; min-width: 0"):
+                    add_run_chart("pick_chart", CHART_HEIGHT)
+                with html.Div(v_if="pick.runs", style=f"flex: 0 0 {HISTOGRAM_WIDTH}px"):
+                    add_run_chart("pick_histogram", CHART_HEIGHT, mode_bar=False)
             with html.Div(v_if="pick.readout", classes="d-flex align-start px-2 pt-1", style="gap: 16px"):
                 html.Div(
                     "{{ pick.readout.time }}",
@@ -761,3 +788,20 @@ def _popup() -> None:
                     html.Div("{{ item.value }}", classes="text-body-2 text-no-wrap")
                     html.Div("{{ item.label }}", classes="text-caption", style=f"color: {MUTED}")
             html.Div("{{ pick.note }}", v_if="pick.note", classes="text-caption px-2 pt-2", style=f"color: {MUTED}")
+
+
+def _band_toggle() -> None:
+    """In the popup's top right corner, for an output's runs: the band around them (``pick_band``),
+    one button for each band of ``analysis.BANDS`` (``pick_bands``)."""
+    with v3.VBtnToggle(
+        v_if="pick.runs && !pick.missing",
+        v_model=("pick_band",),
+        mandatory=True,
+        density="compact",
+        variant="outlined",
+        divided=True,
+        color="primary",
+        classes="mt-1 mr-1",
+        raw_attrs=['title="The band around the runs"'],
+    ):
+        v3.VBtn("{{ band }}", v_for="band in pick_bands", key="band", value=("band",), size="small", classes="text-none")
