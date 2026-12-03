@@ -209,6 +209,53 @@ def test_run_spread():
     assert np.isnan([spread.mean[2], spread.std[2], spread.lo[2], spread.hi[2]]).all()
 
 
+def test_the_minmax_band_is_the_mean_and_the_range_of_the_runs():
+    runs = np.array([[1.0, 5.0, np.nan], [3.0, np.nan, np.nan], [2.0, 4.0, np.nan]])
+    band, spread = analysis.minmax_band(runs), analysis.run_spread(runs)
+    assert band.line == "mean"
+    np.testing.assert_array_equal(band.center, spread.mean)
+    (whole,) = band.ranges
+    assert (whole.label, whole.edges) == ("min–max", ("lowest", "highest"))
+    np.testing.assert_array_equal(whole.lo, spread.lo)
+    np.testing.assert_array_equal(whole.hi, spread.hi)
+    assert [run.tolist() for run in whole.runs] == [[0, 2, -1], [1, 0, -1]]  # which run each edge is
+    assert [label for label, _ in band.spreads] == ["std"]
+    np.testing.assert_array_equal(band.spreads[0][1], spread.std)
+
+
+def test_the_quantile_band_is_the_median_and_nested_quantile_ranges():
+    runs = np.random.default_rng(3).lognormal(0.0, 0.3, (12, 5))  # 12 runs, as in the studies; skewed
+    runs[4, 1] = np.nan  # a run without a value at one time step
+    band = analysis.quantile_band(runs)
+    assert band.line == "median" and band.spreads == ()
+    assert [(part.label, part.edges, part.runs) for part in band.ranges] == [
+        ("5–95 %", ("5 %", "95 %"), None),  # an edge lies between two runs
+        ("25–75 %", ("25 %", "75 %"), None),
+    ]
+    outer, inner = band.ranges
+    np.testing.assert_allclose(band.center, np.nanmedian(runs, axis=0))
+    np.testing.assert_allclose(outer.lo, np.nanquantile(runs, 0.05, axis=0))
+    np.testing.assert_allclose(inner.hi, np.nanquantile(runs, 0.75, axis=0))
+    ordered = np.sort(runs[:, 0])  # of 12 runs, the 5 % quantile lies between the lowest two
+    assert ordered[0] < outer.lo[0] < ordered[1] and ordered[10] < outer.hi[0] < ordered[11]
+    assert (outer.lo <= inner.lo).all() and (inner.hi <= outer.hi).all()  # the middle half within 90 %
+    assert (inner.lo <= band.center).all() and (band.center <= inner.hi).all()
+
+    assert [part.label for part in analysis.quantile_band(runs, levels=((0.025, 0.975),)).ranges] == ["2.5–97.5 %"]
+    empty = analysis.quantile_band(np.full((3, 2), np.nan))  # no run has a value
+    assert np.isnan(empty.center).all() and np.isnan(empty.ranges[0].lo).all()
+
+
+def test_the_bands_a_run_chart_offers():
+    assert list(analysis.BANDS) == ["min–max", "quantiles"]  # the first is the default
+    runs = np.arange(24.0).reshape(12, 2) ** 1.5
+    for make in analysis.BANDS.values():
+        band = make(runs)
+        assert isinstance(band, analysis.Band) and band.center.shape == (2,)
+        outer = band.ranges[0]
+        assert ((outer.lo <= band.center) & (band.center <= outer.hi)).all()
+
+
 def test_expansion_is_volume_over_reference_volume_on_the_terminal_units():
     study = with_volumes(synthetic_study())
     ratio = analysis.expansion(study)

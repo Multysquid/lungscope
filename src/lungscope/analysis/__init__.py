@@ -12,6 +12,17 @@ Public interface
 - ``symmetric_range(*arrays)``: a range centered on zero that covers every finite value.
 - ``quantile_range(values, low, high, axis=None)``: the values at two quantiles of the finite
   values, over all of them or along an axis (e.g. per time step).
+- ``Band``: an uncertainty band of runs over time, per time step: a line (``line`` names it,
+  ``center`` holds it) and ``ranges`` around it, outermost first, each a ``BandRange`` (``label``,
+  ``lo``, ``hi``, its ``edges`` in words, and which run each edge is, if any), plus ``spreads`` to
+  read out beside them.
+- ``minmax_band(runs)``: the mean and the range from the lowest to the highest run, read out with
+  the standard deviation (ddof = 1).
+- ``quantile_band(runs, levels=QUANTILES)``: the median and the ranges between pairs of quantiles,
+  by default 5–95 % and 25–75 %.
+- ``BANDS``: the bands the run chart offers, by name ("min–max", the default, and "quantiles"),
+  each a function of the runs (realization, time) that returns a ``Band``. A new band is one more
+  entry; the app offers every entry in the popup.
 - ``field_summary(fields)``: ``FieldSummary`` of each field (row) over its elements: lowest,
   highest and mean value and the standard deviation of its values (ddof = 0), NaN left out.
 - ``terminal_units(study)``: which entities are terminal units (positive reference volume; where
@@ -88,10 +99,16 @@ from lungscope.analysis.random_field import (
     reconstruct_field,
 )
 from lungscope.analysis.statistics import (
+    BANDS,
+    QUANTILES,
+    Band,
+    BandRange,
     FieldSummary,
     Spread,
     ensemble_mean,
     field_summary,
+    minmax_band,
+    quantile_band,
     quantile_range,
     run_spread,
     symmetric_range,
@@ -99,6 +116,10 @@ from lungscope.analysis.statistics import (
 )
 
 __all__ = [
+    "BANDS",
+    "QUANTILES",
+    "Band",
+    "BandRange",
     "FieldReconstruction",
     "FieldSummary",
     "InputQuantity",
@@ -116,8 +137,10 @@ __all__ = [
     "input_quantities",
     "mean_pressure",
     "mean_pressure_differential",
+    "minmax_band",
     "placeholders",
     "pressure_std",
+    "quantile_band",
     "quantile_range",
     "reconstruct_field",
     "run_spread",

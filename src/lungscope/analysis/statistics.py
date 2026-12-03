@@ -1,6 +1,11 @@
-"""Ensemble statistics and value ranges: pure functions on xarray/numpy data."""
+"""Ensemble statistics and value ranges: pure functions on xarray/numpy data.
+
+The uncertainty bands of runs over time are here as well: ``BANDS`` names the bands a run chart
+offers, each a function of the runs that returns a ``Band``. A new band is one more such function.
+"""
 
 import warnings
+from collections.abc import Callable
 from typing import NamedTuple
 
 import numpy as np
@@ -25,6 +30,33 @@ class FieldSummary(NamedTuple):
     hi: np.ndarray  # highest value
     mean: np.ndarray
     std: np.ndarray  # standard deviation of the field's values (ddof = 0)
+
+
+class BandRange(NamedTuple):
+    """One range of a ``Band``: from ``lo`` to ``hi`` at each time step, (time,) each."""
+
+    label: str  # the range in words, e.g. "min–max" or "5–95 %"
+    lo: np.ndarray
+    hi: np.ndarray
+    edges: tuple[str, str]  # its lower and upper edge in words, e.g. ("lowest", "highest") or ("5 %", "95 %")
+    runs: tuple[np.ndarray, np.ndarray] | None = None  # which run each edge is (-1: none); None between runs
+
+
+class Band(NamedTuple):
+    """An uncertainty band of runs over time: a line and ranges around it, at each time step.
+
+    E.g. the mean and the range from the lowest to the highest run, or the median and ranges
+    between quantiles. The run chart draws the ranges around the line and reads out, at a time
+    step, the line's value, the ``spreads`` and the ranges from the inside out.
+    """
+
+    line: str  # what the line is, e.g. "mean"
+    center: np.ndarray  # (time,): the line's values
+    ranges: tuple[BandRange, ...]  # outermost first: each lies within the one before it
+    spreads: tuple[tuple[str, np.ndarray], ...] = ()  # more to read out, e.g. ("std", values per time step)
+
+
+QUANTILES = ((0.05, 0.95), (0.25, 0.75))  # the quantile band: 90 % of the runs and their middle half
 
 
 def field_summary(fields) -> FieldSummary:
@@ -98,3 +130,46 @@ def quantile_range(values: np.ndarray, low: float, high: float, axis: int | None
         warnings.simplefilter("ignore", RuntimeWarning)  # a slice without finite values
         lo, hi = np.nanquantile(values, [low, high], axis=axis)
     return (float(lo), float(hi)) if axis is None else (lo, hi)
+
+
+def minmax_band(runs: np.ndarray) -> Band:
+    """The mean of the runs (the first axis) and the range from the lowest to the highest run.
+
+    Read out with the standard deviation (ddof = 1). NaN values (a run without a value) are left
+    out, as in ``run_spread``; each edge names its run.
+    """
+    spread = run_spread(runs)
+    whole = BandRange("min–max", spread.lo, spread.hi, ("lowest", "highest"), (spread.lowest, spread.highest))
+    return Band("mean", spread.mean, (whole,), (("std", spread.std),))
+
+
+def quantile_band(runs: np.ndarray, levels: tuple[tuple[float, float], ...] = QUANTILES) -> Band:
+    """The median of the runs (the first axis) and a range between two quantiles for each pair in ``levels``.
+
+    ``levels`` are pairs (low, high) of quantiles from 0 to 1, outermost first. A quantile lies
+    between two runs (NumPy's linear interpolation of the sorted values): of 12 runs, the 5 %
+    quantile lies between the lowest and the second lowest, so the 5–95 % range is not much
+    narrower than min–max, while 25–75 % holds about the middle six runs. NaN values are left out.
+    """
+    runs = np.asarray(runs, dtype=float)
+    median, _ = quantile_range(runs, 0.5, 0.5, axis=0)
+    ranges = tuple(
+        BandRange(
+            f"{_percent(low)}–{_percent(high)} %",
+            *quantile_range(runs, low, high, axis=0),
+            (f"{_percent(low)} %", f"{_percent(high)} %"),
+        )
+        for low, high in levels
+    )
+    return Band("median", median, ranges)
+
+
+BANDS: dict[str, Callable[[np.ndarray], Band]] = {  # the bands a run chart offers, by name; the first by default
+    "min–max": minmax_band,
+    "quantiles": quantile_band,
+}
+
+
+def _percent(quantile: float) -> str:
+    """A quantile in percent, e.g. 0.05 as "5" and 0.025 as "2.5"."""
+    return f"{100 * quantile:g}"
