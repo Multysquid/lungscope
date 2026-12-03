@@ -1,5 +1,7 @@
-"""Geometry, the front view and lung of a tree, picking, colors, the scene and the run chart on
-small synthetic trees, no browser."""
+"""Geometry, the front view and lung of a tree, picking, colors, the scene, the run chart and its
+histogram on small synthetic trees, no browser."""
+
+import json
 
 import numpy as np
 import pytest
@@ -32,7 +34,8 @@ from lungscope.views.coloring import (
 from lungscope.views.geometry import DrawnCells, build_geometry, mesh_nodes, tube_radii
 from lungscope.views.lung_shape import analyse_tree, front_view, lung_surface
 from lungscope.views.picking import ElementPicker
-from lungscope.views.run_chart import figure_at, run_chart, run_readout
+from lungscope.views.run_chart import PICKED_COLOR, figure_at, run_chart, run_readout
+from lungscope.views.run_histogram import histogram_at
 from lungscope.views.scene import LungScene, _field
 
 
@@ -423,6 +426,51 @@ def test_the_run_chart_draws_the_run_the_view_shows_bold():
     assert readout["items"][0] == {"label": "sample 1", "value": f"{2.2:.{chart.digits}f} Pa"}
     assert readout["items"][1:] == chart.readouts[1]["items"] and readout["time"] == "t = 0.20 s"
     assert run_readout(chart, 1) == chart.readouts[1] and len(figure_at(chart, 1)["data"]) == 8  # no run: as before
+
+
+def test_the_run_chart_draws_quantile_ranges_around_the_median():
+    times = np.linspace(0.1, 1.0, 4)
+    runs = np.random.default_rng(5).lognormal(0.0, 0.2, (12, 4))
+    chart = run_chart(times, runs, "expansion V/V₀", "", revision="3/expansion", band="quantiles")
+    upper, lower = chart.figure["data"][:6], chart.figure["data"][6:]
+    assert [trace["name"] for trace in upper] == ["5 %", "5–95 %", "25 %", "25–75 %", "each run", "median"]
+    outer_lo, outer_hi, _, inner_hi = upper[:4]
+    assert outer_hi["fill"] == inner_hi["fill"] == "tonexty" and outer_hi["fillcolor"] != inner_hi["fillcolor"]
+    assert (outer_hi["legendgroup"], inner_hi["legendgroup"]) == ("band", "band 2")
+    assert "customdata" not in outer_lo and outer_lo["hovertemplate"].endswith(" · 5 %<extra></extra>")
+    median = np.median(runs, axis=0)
+    np.testing.assert_allclose(upper[5]["y"], median, atol=1e-5)
+    np.testing.assert_allclose(lower[5]["y"], 0.0, atol=1e-9)  # the lower panel: each run minus the median
+    assert chart.figure["layout"]["annotations"][1]["text"] == "each run minus the median"
+    assert [item["label"] for item in chart.readouts[2]["items"]] == ["median", "25–75 %", "5–95 %"]
+    bold = figure_at(chart, 2, run=3, name="sample 3")["data"][-1]
+    np.testing.assert_allclose(bold["y"], runs[3] - median, atol=1e-5)
+
+
+def test_the_histogram_counts_the_runs_at_the_time_step():
+    times = np.array([0.1, 0.2, 0.3])
+    runs = np.array([[1.0, 2.0, 3.0], [1.0, 2.2, 3.3], [1.0, 1.8, np.nan], [1.0, 2.1, 2.7]])
+    chart = run_chart(times, runs, "pressure", "Pa", revision="7/pressure", band="quantiles")
+    figure = histogram_at(chart, 1)
+    bars, ticks = figure["data"]
+    assert len(bars["x"]) == 3 and sum(bars["x"]) == 4  # Sturges' rule: 3 bins for 4 runs
+    assert ticks["customdata"] == [0, 1, 2, 3] and ticks["y"] == [2.0, 2.2, 1.8, 2.1]  # a tick per run
+    low, high = figure["layout"]["yaxis"]["range"]
+    assert 1.7 < low < 1.8 and 2.2 < high < 2.3  # an axis of its own: the values at this step
+    assert figure["layout"]["annotations"][0]["text"] == "at t = 0.20 s"
+    ranges = [shape for shape in figure["layout"]["shapes"] if shape["type"] == "rect"]
+    np.testing.assert_allclose([ranges[0]["y0"], ranges[0]["y1"]], np.quantile(runs[:, 1], [0.05, 0.95]))
+    (median,) = [shape for shape in figure["layout"]["shapes"] if shape["type"] == "line"]
+    assert median["y0"] == pytest.approx(np.median(runs[:, 1]))
+
+    assert sum(histogram_at(chart, 2)["data"][0]["x"]) == 3  # a run without a value is not counted
+    assert histogram_at(chart, 0)["data"][0]["x"] == [4]  # all the same: one bin
+    picked = histogram_at(chart, 1, run=2, name="sample 2")
+    assert picked["data"][-1]["name"] == "sample 2" and picked["data"][-1]["y"] == [1.8]
+    assert (picked["layout"]["shapes"][-1]["y0"], picked["layout"]["shapes"][-1]["line"]["color"]) == (1.8, PICKED_COLOR)
+    json.dumps(picked)  # plain data, ready for the page's state
+    lonely = run_chart(times, np.array([[1.0, np.nan, 2.0]]), "pressure", "Pa", revision="x")
+    assert histogram_at(lonely, 1)["data"] == []  # no run has a value at this step
 
 
 def test_one_sample_choices_draw_one_run_like_the_mean(tree):

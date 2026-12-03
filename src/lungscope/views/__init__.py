@@ -53,14 +53,18 @@ Public interface
 - ``add_legend()``: the legend of the coloring (state variable ``legend``); on an overview it
   notes what is drawn as lines and dots. Its slider sets the value window (``value_window``),
   its switch in the top right corner the dynamic range (``dynamic_range``).
-- ``run_chart(times, runs, label, unit, revision)``: the plot of one element's runs over time;
-  a ``RunChart`` with ``figure`` (a Plotly figure as plain data, without a time marker),
-  ``times`` and ``readouts`` (one per time step), or None if no run has a value.
-  ``figure_at(chart, step, run=None, name="")`` marks a time step and draws a run bold (the one
-  the 3D view shows, named e.g. "sample 3"); ``run_readout(chart, step, run=None, name="")``
-  says what the plot shows at the step, the run's value first. ``element_title(mesh, element,
-  is_unit)`` names the element.
-- ``add_run_chart(state_name, height)``: the plot's widget.
+- ``run_chart(times, runs, label, unit, revision, band="min–max")``: the plot of one element's
+  runs over time, with a band of ``analysis.BANDS`` around its line (min–max around the mean, or
+  quantile ranges around the median); a ``RunChart`` with ``figure`` (a Plotly figure as plain
+  data, without a time marker), ``times``, ``readouts`` (one per time step) and the ``band``, or
+  None if no run has a value. ``figure_at(chart, step, run=None, name="")`` marks a time step
+  and draws a run bold (the one the 3D view shows, named e.g. "sample 3");
+  ``run_readout(chart, step, run=None, name="")`` says what the plot shows at the step, the
+  run's value first. ``element_title(mesh, element, is_unit)`` names the element.
+- ``histogram_at(chart, step, run=None, name="")``: the histogram of a ``RunChart``'s runs at
+  a time step, as a Plotly figure: bars of runs per bin on a value axis of their own, a tick per
+  run, the chart's band at that step behind them and the run the 3D view shows marked.
+- ``add_run_chart(state_name, height, mode_bar=True)``: the widget of a plot or a histogram.
 - ``sample_chart(ids, values, label, unit, revision)``: the plot of one element's input in every
   sample, a ``SampleChart`` (or None if it has no value); ``sample_figure_at(chart, pick)`` marks
   the picked sample, ``sample_readout(chart, pick)`` says what the plot shows.
@@ -75,7 +79,8 @@ choices, legends, quantities over time), ``picking`` (what a click hits: the dra
 an overview what is drawn within a few pixels), ``rendering`` (server images only in server
 rendering), ``updates`` (an update sends only what changed), ``update_order`` (the browser
 applies the scene's updates one at a time, in order; with its script in ``serve/``), ``scene``,
-``legend``, ``run_chart``, ``sample_picker`` and ``demo``.
+``legend``, ``run_chart``, ``run_histogram`` (the histogram beside the run chart),
+``sample_picker`` and ``demo``.
 """
 
 from lungscope.views.demo import add_demo_view
@@ -94,6 +99,7 @@ from lungscope.views.run_chart import (
     sample_figure_at,
     sample_readout,
 )
+from lungscope.views.run_histogram import histogram_at
 from lungscope.views.sample_picker import add_sample_picker, sample_panel
 from lungscope.views.scene import MEAN, STD, LungScene, add_scene_view
 
@@ -111,6 +117,7 @@ __all__ = [
     "element_title",
     "entity_mesh",
     "figure_at",
+    "histogram_at",
     "lobe_surface",
     "run_chart",
     "run_readout",
