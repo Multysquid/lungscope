@@ -1,11 +1,14 @@
-"""The plot of one element: every run of a quantity over time, their spread and the mean.
+"""The plot of one element: every run of a quantity over time, their band and its line.
 
 The chart is a Plotly figure as plain data (lists and dicts) for trame-plotly. Two panels share
-the time axis: the values (each run thin and gray, their min–max band, the mean in bold) and
-each run's difference from the mean, where a spread too small to see beside the values shows
-(pressures of hundreds of Pa differ by hundredths of a Pa between the runs). A vertical line
-marks the selected time step, and the run the 3D view shows, if it shows one, is drawn bold.
-``add_run_chart`` puts the chart into the page.
+the time axis: the values (each run thin and gray, their band, its line in bold) and each run's
+difference from that line, where a spread too small to see beside the values shows (pressures
+of hundreds of Pa differ by hundredths of a Pa between the runs). The band is one of
+``analysis.BANDS``: by default the range from the lowest to the highest run around the mean, or
+ranges between quantiles around the median, the inner ones darker. A vertical line marks the
+selected time step, and the run the 3D view shows, if it shows one, is drawn bold.
+``add_run_chart`` puts the chart into the page; ``run_histogram`` draws the runs' values at the
+selected time step beside it.
 
 In the input mode the plot shows an input of the element instead (``sample_chart``): its value
 in every sample as a dot, with the mean and a band of one standard deviation around it, and the
@@ -27,12 +30,14 @@ from plotly.subplots import make_subplots
 from trame.widgets import html
 from trame.widgets import plotly as plotly_widgets
 
-from lungscope.analysis import Spread, run_spread
+from lungscope.analysis import BANDS, Band, BandRange, Spread, run_spread
 
-MEAN_COLOR = "#2a78d6"  # the accent: the mean is the series the chart is about
+DEFAULT_BAND = next(iter(BANDS))  # "min–max"
+MEAN_COLOR = "#2a78d6"  # the accent: the band's line (the mean or the median) is the series the chart is about
 RUN_COLOR = "rgba(137, 135, 129, 0.55)"  # each run: muted gray, behind the mean
 PICKED_COLOR = "#d55e00"  # the run the 3D view shows: apart from the mean's blue, also for color blindness
 BAND_COLOR = "rgba(42, 120, 214, 0.12)"  # min–max: a wash of the mean's hue
+BAND_COLORS = (BAND_COLOR, "rgba(42, 120, 214, 0.26)")  # a band's ranges from the outside in: inner ones darker
 TEXT_COLOR = "#52514e"
 MUTED_COLOR = "#898781"
 GRID_COLOR = "#e1e0d9"
@@ -91,18 +96,23 @@ class RunChart:
     times: np.ndarray
     readouts: list[dict]  # per time step: "time" and "items" (label, value) in words
     runs: np.ndarray | None = None  # (realization, time): the values, for a picked run (figure_at)
-    mean: np.ndarray | None = None  # (time,): their mean
+    center: np.ndarray | None = None  # (time,): the band's line, e.g. their mean
     digits: int = 2  # decimals of the values in words
     unit: str = ""
+    band: Band | None = None  # the band drawn around the line, for the histogram beside the chart
 
 
-def add_run_chart(state_name: str, height: int) -> None:
-    """The chart's widget: the Plotly figure in state variable ``state_name`` (data and layout)."""
+def add_run_chart(state_name: str, height: int, mode_bar: bool = True) -> None:
+    """The chart's widget: the Plotly figure in state variable ``state_name`` (data and layout).
+
+    Also for the histogram beside it, without Plotly's buttons (``mode_bar`` False).
+    """
     with html.Div(style=f"height: {height}px"):
         plotly_widgets.Figure(
             state_variable_name=state_name,
             display_logo=("false",),
             mode_bar_buttons_to_remove=("['select2d', 'lasso2d']",),
+            **({} if mode_bar else {"display_mode_bar": ("false",)}),
         )
 
 
@@ -117,61 +127,88 @@ def element_title(mesh: pv.UnstructuredGrid, element: int, is_unit: bool) -> str
     return title
 
 
-def run_chart(times, runs, label: str, unit: str, revision: str) -> RunChart | None:
+def run_chart(times, runs, label: str, unit: str, revision: str, band: str = DEFAULT_BAND) -> RunChart | None:
     """Chart of one element's runs, an array (realization, time); None if no run has a value.
 
-    ``label`` and ``unit`` name the values. ``revision`` names the element and quantity: while
-    it stays the same, Plotly keeps the reader's zoom when the figure is replaced. Runs are
-    numbered from 0, like the realizations (and the output folders) of the study.
+    ``label`` and ``unit`` name the values. ``band`` names the band of ``analysis.BANDS`` drawn
+    around its line: by default min–max around the mean. ``revision`` names the element and
+    quantity: while it stays the same, Plotly keeps the reader's zoom when the figure is replaced.
+    Runs are numbered from 0, like the realizations (and the output folders) of the study.
     """
     times = np.asarray(times, dtype=float)
     runs = np.asarray(runs, dtype=float)
     if not np.isfinite(runs).any():
         return None
-    spread = run_spread(runs)
-    digits = _decimals(spread)
+    shown = BANDS[band](runs)
+    digits = _decimals(run_spread(runs))  # the same decimals for every band
     suffix = f" {unit}" if unit else ""
     value = f"%{{y:.{digits}f}}{suffix}"  # (plotly.js 3.0 ignores a format with a "+" sign flag)
     x, x_runs = _data(times), _data(np.tile(np.append(times, np.nan), len(runs)))
     data = []
-    for row, base in ((1, 0.0), (2, spread.mean)):
+    for row, base in ((1, 0.0), (2, shown.center)):
         top = row == 1
         axes = {"xaxis": "x", "yaxis": "y"} if top else {"xaxis": "x2", "yaxis": "y2"}
         joined = np.column_stack([runs - base, np.full(len(runs), np.nan)])
         traces = [
-            {
-                "x": x, "y": _data(spread.lo - base, digits), "customdata": [int(k) for k in spread.lowest],
-                "mode": "lines", "line": {"width": 0}, "name": "lowest", "legendgroup": "band", "showlegend": False,
-                "hovertemplate": f"{value} · lowest, run %{{customdata}}<extra></extra>",
-            },
-            {
-                "x": x, "y": _data(spread.hi - base, digits), "customdata": [int(k) for k in spread.highest],
-                "mode": "lines", "line": {"width": 0}, "fill": "tonexty", "fillcolor": BAND_COLOR,
-                "name": "min–max", "legendgroup": "band", "showlegend": top,
-                "hovertemplate": f"{value} · highest, run %{{customdata}}<extra></extra>",
-            },
+            trace
+            for depth, part in enumerate(shown.ranges)
+            for trace in _range_edges(part, depth, x, base, value, digits, top)
+        ]
+        traces += [
             {
                 "x": x_runs, "y": _data(joined, digits), "mode": "lines", "connectgaps": False,
                 "line": {"color": RUN_COLOR, "width": 1}, "name": "each run", "legendgroup": "runs",
                 "showlegend": top, "hoverinfo": "skip",
             },
             {
-                "x": x, "y": _data(spread.mean - base, digits), "mode": "lines",
-                "line": {"color": MEAN_COLOR, "width": 2}, "name": "mean", "legendgroup": "mean", "showlegend": top,
-                **({"hovertemplate": f"{value} · mean<extra></extra>"} if top else {"hoverinfo": "skip"}),
+                "x": x, "y": _data(shown.center - base, digits), "mode": "lines",
+                "line": {"color": MEAN_COLOR, "width": 2}, "name": shown.line, "legendgroup": shown.line,
+                "showlegend": top,
+                **({"hovertemplate": f"{value} · {shown.line}<extra></extra>"} if top else {"hoverinfo": "skip"}),
             },
         ]
         data += [{"type": "scatter", **trace, **axes} for trace in traces]
     layout = copy.deepcopy(PANELS)
     named = f"{label} [{unit}]" if unit else label
-    difference = f"each run minus the mean [{unit}]" if unit else "each run minus the mean"
+    difference = f"each run minus the {shown.line}" + (f" [{unit}]" if unit else "")
     layout["annotations"] = [
         _panel_title(named, layout["yaxis"]["domain"][1]),
         _panel_title(difference, layout["yaxis2"]["domain"][1]),
     ]
     layout["uirevision"] = revision
-    readouts = [_readout(spread, step, time, digits, suffix) for step, time in enumerate(times)]
-    return RunChart({"data": data, "layout": layout}, times, readouts, runs, spread.mean, digits, unit)
+    readouts = [_readout(shown, step, time, digits, suffix) for step, time in enumerate(times)]
+    return RunChart({"data": data, "layout": layout}, times, readouts, runs, shown.center, digits, unit, shown)
+
+
+def band_color(depth: int) -> str:
+    """The fill of a band's range, ``depth`` 0 being the outermost: the inner ones darker."""
+    return BAND_COLORS[min(depth, len(BAND_COLORS) - 1)]
+
+
+def _range_edges(part: BandRange, depth: int, x: list, base, value: str, digits: int, top: bool) -> list[dict]:
+    """The two edges of one range of a band, filled between (``depth`` 0: the outermost range).
+
+    An edge that is a run names it when hovered, e.g. "lowest, run 3"; ``base`` is subtracted
+    (the band's line, in the lower panel).
+    """
+    group = "band" if depth == 0 else f"band {depth + 1}"
+    edges = []
+    for side, (values, edge) in enumerate(((part.lo, part.edges[0]), (part.hi, part.edges[1]))):
+        trace = {"x": x, "y": _data(values - base, digits), "mode": "lines", "line": {"width": 0}}
+        if part.runs is not None:
+            trace["customdata"] = [int(k) for k in part.runs[side]]
+            trace["hovertemplate"] = f"{value} · {edge}, run %{{customdata}}<extra></extra>"
+        else:
+            trace["hovertemplate"] = f"{value} · {edge}<extra></extra>"
+        if side == 0:
+            trace |= {"name": edge, "legendgroup": group, "showlegend": False}
+        else:
+            trace |= {
+                "fill": "tonexty", "fillcolor": band_color(depth), "name": part.label, "legendgroup": group,
+                "showlegend": top,
+            }
+        edges.append(trace)
+    return edges
 
 
 def figure_at(chart: RunChart, step: int, run: int | None = None, name: str = "") -> dict:
@@ -194,7 +231,7 @@ def figure_at(chart: RunChart, step: int, run: int | None = None, name: str = ""
             *data,
             {**picked, "y": _data(chart.runs[run], chart.digits), "name": name, "legendgroup": "picked",
              "hovertemplate": f"{value} · {name}<extra></extra>", "xaxis": "x", "yaxis": "y"},
-            {**picked, "y": _data(chart.runs[run] - chart.mean, chart.digits), "name": name, "legendgroup": "picked",
+            {**picked, "y": _data(chart.runs[run] - chart.center, chart.digits), "name": name, "legendgroup": "picked",
              "showlegend": False, "hoverinfo": "skip", "xaxis": "x2", "yaxis": "y2"},
         ]
     return {"data": data, "layout": {**chart.figure["layout"], "shapes": shapes}}
@@ -311,20 +348,19 @@ def _panel_title(text: str, top: float) -> dict:
     }
 
 
-def _readout(spread: Spread, step: int, time: float, digits: int, suffix: str) -> dict:
-    """What the chart shows at one time step, in words: mean, standard deviation, range."""
-    mean = spread.mean[step]
-    if not np.isfinite(mean):
+def _readout(band: Band, step: int, time: float, digits: int, suffix: str) -> dict:
+    """What the chart shows at one time step, in words: the band's line, its spreads (e.g. the
+    standard deviation) and its ranges from the inside out, e.g. mean, std, min–max."""
+    center = band.center[step]
+    if not np.isfinite(center):
         return {"time": f"t = {time:.2f} s", "items": [{"label": "value", "value": "none"}]}
-    low, high = spread.lo[step], spread.hi[step]
-    return {
-        "time": f"t = {time:.2f} s",
-        "items": [
-            {"label": "mean", "value": f"{mean:.{digits}f}{suffix}"},
-            {"label": "std", "value": f"{_significant(spread.std[step])}{suffix}"},
-            {"label": "min–max", "value": f"{low:.{digits}f} – {high:.{digits}f}{suffix}"},
-        ],
-    }
+    items = [{"label": band.line, "value": f"{center:.{digits}f}{suffix}"}]
+    items += [{"label": label, "value": f"{_significant(values[step])}{suffix}"} for label, values in band.spreads]
+    items += [
+        {"label": part.label, "value": f"{part.lo[step]:.{digits}f} – {part.hi[step]:.{digits}f}{suffix}"}
+        for part in reversed(band.ranges)
+    ]
+    return {"time": f"t = {time:.2f} s", "items": items}
 
 
 def _decimals(spread: Spread) -> int:
