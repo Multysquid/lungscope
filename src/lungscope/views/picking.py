@@ -2,7 +2,7 @@
 
 A tree drawn whole is hit where the line of sight first meets its drawn cells (``ElementPicker``).
 The overview of a large tree (see ``overview``) draws most airways as lines one pixel wide and the
-terminal units as dots of two pixels, too thin to be hit by a line of sight. ``TreePicker``
+terminal units as dots POINT_SIZE pixels wide, too thin to be hit by a line of sight. ``TreePicker``
 therefore counts how far the shapes are from the line of sight in pixels of the view: it takes the
 front-most element drawn under the pointer, else the nearest one within PICK_PIXELS.
 

@@ -39,7 +39,7 @@ OVERVIEW_ABOVE = 2_000  # trees with more elements are drawn as an overview
 OVERVIEW_TUBES = 1_024  # airways drawn as tubes
 OVERVIEW_SPHERE = (16, 12)  # joint spheres of the tubes: points around and from pole to pole
 LINE_WIDTH = 1  # pixels: the other airways
-POINT_SIZE = 2  # pixels: the terminal units
+POINT_SIZE = 5  # pixels: the terminal units, square dots that stay visible on a large screen
 
 
 @dataclass
