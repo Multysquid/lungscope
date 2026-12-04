@@ -19,6 +19,31 @@ the scene and scroll to zoom.
 The project uses Python 3.12 for development. A standard Python environment
 also works with `python -m pip install -e .` followed by `lungscope`.
 
+## Viewing a study
+
+A forward uncertainty study is the output folder of the supplied QUEENS script
+`run_uq.py`: a `study.json` that lists the samples, and each sample's input mesh
+and 4C result series. Open it with
+
+```sh
+uv run --locked lungscope --study output/random_field/study.json
+```
+
+| Option | |
+| --- | --- |
+| `--study PATH` | a study's `study.json` |
+| `--mesh PATH` | a single lung model (`.vtu` with line elements) instead of a study |
+| `--lobes DIR` | draw the lung from CT lobe masks (`lobe_*.nii.gz` and `lobes.json`) |
+| `-p N`, `--port N` | serve on port N instead of 8080 |
+| `--server` | open no browser |
+
+`lungscope-fit-lobes DIR --mesh lung.vtu` writes the `lobes.json` that places
+lobe masks on a lung model, for masks that come without one.
+
+The [user guide](docs/user-guide.md) explains the views and controls. The
+[developer guide](docs/developer-guide.md) explains the code's layers and how
+to add quantities, uncertainty bands and linked views.
+
 ## Project
 
 The goal is an extensible local browser application for inspecting reduced
