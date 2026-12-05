@@ -24,6 +24,7 @@ from lungscope.views.coloring import (
     field_range,
     field_values,
 )
+from lungscope.views.overview import POINT_SIZE
 from lungscope.views.picking import ViewPoint
 
 THROUGH_AIRWAY_1 = {"mode": "local", "ray": [[2.5, -50, -12.5], [2.5, 50, -12.5]]}  # (0,0,-10)-(5,0,-15)
@@ -540,7 +541,7 @@ def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
 
 def test_a_click_beside_everything_drawn_picks_the_dot_under_the_pointer():
     # A click where the browser drew nothing comes without an event: the line of sight runs through where
-    # the pointer was, from the server's camera, and a 2-px dot is under the pointer.
+    # the pointer was, from the server's camera, and the dot is under the pointer.
     server = get_server("test_large_click", client_type="vue3")
     study = tree_study(unit_length=3.0)
     scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
@@ -559,11 +560,13 @@ def test_a_click_beside_everything_drawn_picks_the_dot_under_the_pointer():
     click(server, None, at=middle)
     assert state.pick["title"] == "Terminal unit 2047"
     send(state, pick=None, pick_element=None)
-    # 0.75 CSS px right of and below the dot, the pointer is on a pixel the dot covers; on a screen of 2
-    # device pixels per CSS pixel the dot is half as wide and leaves that pixel to the airway behind it.
-    # Where the browser drew something, its event's line of sight runs through the pointer itself, not
-    # through the centre of the pixel it is on: where the pointer was decides.
-    beside = [400.75, 300.75, *VIEW]
+    # 1.75 CSS px right of and below the dot's centre, the pointer is on a pixel the dot covers: its centre
+    # is 1.5 px off, within POINT_SIZE / 2. On a screen of 2 device pixels per CSS pixel the dot is half as
+    # wide, and the centre of the pixel under the pointer is 3.5 device px off: the dot leaves that pixel
+    # to the airway behind it. Where the browser drew something, its event's line of sight runs through
+    # the pointer itself, not through the centre of the pixel it is on: where the pointer was decides.
+    assert 1.5 < POINT_SIZE / 2 < 3.5
+    beside = [401.75, 301.75, *VIEW]
     near, far = ViewPoint.of(camera, *beside).sight()
     for event in (None, {"mode": "local", "ray": [near.tolist(), far.tolist()]}):
         for ratio, title in ((1, "Terminal unit 2047"), (2, "Airway 1023 · generation 10")):

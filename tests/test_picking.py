@@ -7,7 +7,7 @@ import pyvista as pv
 from conftest import binary_tree
 
 from lungscope.views.geometry import SPHERE_SCALE
-from lungscope.views.overview import build_overview
+from lungscope.views.overview import POINT_SIZE, build_overview
 from lungscope.views.picking import (
     PICK_PIXELS,
     ElementPicker,
@@ -60,7 +60,7 @@ def test_tree_picker_takes_what_is_under_the_cursor():
     assert TreePicker(tubes=TUBE, lines=line(0.0, -3.0, 1)).pick(up) == 1  # seen from below
     beside = ([[[-5.0, 1.003, 0.0], [5.0, 1.003, 0.0]]], [1.0], [0])  # its side 0.3 px beside the line of sight
     assert TreePicker(tubes=beside, lines=line(0.004, -3.0, 1)).pick(down) == 1  # what is drawn there
-    dot = TreePicker(tubes=TUBE, dots=([[0.009, 0.0, 3.0]], [9]))  # 0.9 px off, in front: a dot is 2 px wide
+    dot = TreePicker(tubes=TUBE, dots=([[0.009, 0.0, 3.0]], [9]))  # 0.9 px off, in front: within the dot
     assert dot.pick(down) == 9
     joint = TreePicker(tubes=TUBE, spheres=([[0.0, 0.0, 5.0]], [0.5], [7]))
     assert joint.pick(down) == 7  # a joint sphere belongs to the element that owns it
@@ -75,10 +75,12 @@ def test_tree_picker_takes_what_is_under_the_cursor():
 def test_tree_picker_takes_dots_and_lines_where_gl_draws_them():
     down = looking(*DOWN)  # screen x runs along x, screen y against y
     behind = line(0.0, -3.0, 1)  # under the pointer, behind the rest
-    # a dot is a square of 2 x 2 pixels: 0.8 px right of and below the pointer it covers the pointer's pixel,
-    # where a round dot 2 px wide would leave the line behind it
-    assert TreePicker(lines=behind, dots=([[0.008, -0.008, 3.0]], [9])).pick(down) == 9
-    assert TreePicker(lines=behind, dots=([[0.011, 0.0, 3.0]], [9])).pick(down) == 1  # 1.1 px beside it: not
+    # a dot is a square POINT_SIZE pixels wide: 0.4 of that right of and below the pointer it covers the
+    # pointer's pixel, where a round dot as wide would leave the line behind it
+    off = 0.4 * POINT_SIZE * PIXEL
+    assert TreePicker(lines=behind, dots=([[off, -off, 3.0]], [9])).pick(down) == 9
+    beside = 0.55 * POINT_SIZE * PIXEL
+    assert TreePicker(lines=behind, dots=([[beside, 0.0, 3.0]], [9])).pick(down) == 1  # just beside it: not
     # a line is a band 1 px wide between its ends, without round caps: ending 0.3 px before the pointer, in
     # line with it, or beginning 0.3 px after it, it leaves the pointer's pixel to the tube behind
     for ends in ([[-1.0, 0.0, 3.0], [-0.003, 0.0, 3.0]], [[0.003, 0.0, 3.0], [1.0, 0.0, 3.0]]):
@@ -104,6 +106,7 @@ def test_view_point_cuts_segments_at_the_clipping_planes():
 
 def test_tree_picker_tolerance():
     assert PICK_PIXELS == 4
+    assert POINT_SIZE / 2 < 3  # the dots here, 3 px or more off the line of sight, are not under the pointer
     down = looking(*DOWN)
     dot = TreePicker(dots=([[0.03, 0.0, 0.0]], [9]))  # 3 px beside the line of sight
     assert dot.pick(down) == 9
@@ -115,8 +118,8 @@ def test_tree_picker_tolerance():
     assert under.pick(down, ["airways"]) == 1  # the units hidden: the line 3 px away
     assert under.pick(looking(*DOWN, EXACT), ["airways"]) is None  # tiny pixels: only what the line of sight hits
     # the nearest within reach, then the front-most
-    assert TreePicker(dots=([[0.03, 0.0, 5.0], [0.02, 0.0, -5.0]], [12, 13])).pick(down) == 13
-    assert TreePicker(dots=([[0.02, 0.0, -5.0], [0.0, 0.02, 5.0]], [13, 12])).pick(down) == 12
+    assert TreePicker(dots=([[0.035, 0.0, 5.0], [0.03, 0.0, -5.0]], [12, 13])).pick(down) == 13
+    assert TreePicker(dots=([[0.03, 0.0, -5.0], [0.0, 0.03, 5.0]], [13, 12])).pick(down) == 12
     # in perspective a pixel grows with the depth: of two dots as far off the line of sight, the far one
     # is fewer pixels off
     perspective = looking(*DOWN, 0.001, perspective=True)  # 0.001 per unit of depth from the camera at z = 21
