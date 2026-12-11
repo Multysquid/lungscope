@@ -1,11 +1,10 @@
-"""Geometry of the lung model for drawing: airway and terminal-unit tubes, joint spheres.
+"""Geometry of the lung model for drawing: airway tubes and joint spheres.
 
 The model is a mesh of line elements (airways and terminal units, as in 4C's VTU input).
 Airways become cylinders with the radius from the cell array ``radius`` (a thin default where
 there is none) and get a sphere wherever they meet. Terminal units, the elements with a reference
-volume (``v0`` in 4C input files, ``v_0`` in result files), become cylinders too: they continue
-the airway they hang on, with its radius (their own ``radius`` is a placeholder zero in 4C's
-input). Their reference volume is not drawn; the lung surface around the tree accounts for it.
+volume (``v0`` in 4C input files, ``v_0`` in result files), are no part of this geometry: they are
+drawn as spheres whose size follows their expansion (see ``spheres``).
 
 ``DrawnCells`` lets a drawn piece draw the cells of some elements only, e.g. those in a value window.
 """
@@ -94,23 +93,22 @@ def unit_radii(volumes: np.ndarray) -> np.ndarray:
 
 @dataclass
 class Geometry:
-    """What gets drawn; every cell carries ``element_index``, the element it shows."""
+    """What gets drawn of the airways; every cell carries ``element_index``, the element it shows."""
 
     airways: pv.PolyData | None  # cylinders and joint spheres, or the surface of a non-line mesh
-    units: pv.PolyData | None  # one cylinder per terminal unit
 
 
 def build_geometry(mesh: pv.UnstructuredGrid, n_sides: int = TUBE_SIDES) -> Geometry:
-    """Cylinders for the airways and the terminal units, spheres where airways meet.
+    """Cylinders for the airways, spheres where they meet.
 
     A joint sphere belongs to the thickest element at its point and is SPHERE_SCALE x its radius.
-    Points that only terminal units reach (their free ends) get no joint sphere; the cylinders
-    are capped there. A mesh that is not made of lines is shown as its surface.
+    Points that only terminal units reach (their free ends) get no joint sphere. A mesh that is not
+    made of lines is shown as its surface.
     """
     mesh = mesh.copy()
     mesh.cell_data["element_index"] = np.arange(mesh.n_cells)
     if not is_line_mesh(mesh):
-        return Geometry(surface(mesh), None)
+        return Geometry(surface(mesh))
     radii = tube_radii(mesh)
     is_unit = unit_mask(mesh)
     nodes = mesh_nodes(mesh, radii)
@@ -122,13 +120,7 @@ def build_geometry(mesh: pv.UnstructuredGrid, n_sides: int = TUBE_SIDES) -> Geom
     if joints.any():
         owner = nodes.owner[joints]
         pieces.append(_spheres(nodes.positions[joints], SPHERE_SCALE * radii[owner], owner))
-    units = None
-    if is_unit.any():
-        ids = np.flatnonzero(is_unit)
-        unit_tubes = radii.copy()
-        unit_tubes[ids] = unit_tube_radii(nodes, radii, ids)
-        units = _cylinders(mesh.extract_cells(ids), unit_tubes, n_sides)
-    return Geometry(surface(pv.merge(pieces, merge_points=False)) if pieces else None, units)
+    return Geometry(surface(pv.merge(pieces, merge_points=False)) if pieces else None)
 
 
 def _cylinders(lines: pv.UnstructuredGrid, radii: np.ndarray, n_sides: int) -> pv.PolyData:
@@ -171,7 +163,7 @@ class DrawnCells:
 
     trame-vtk describes no cells of a kind that has none, and nothing of a piece without cells,
     so the browser keeps what it had: a piece left without cells (``empty``) must be hidden. The
-    pieces drawn have cells of one kind each (lines, dots, or the triangles of smooth shading).
+    pieces drawn have cells of one kind each (lines, or the triangles of smooth shading).
     """
 
     def __init__(self, piece: pv.PolyData) -> None:
@@ -248,16 +240,3 @@ def unit_centres(nodes: Nodes, units: np.ndarray) -> np.ndarray:
     free = np.where(degree[b] == 1, b, np.where(degree[a] == 1, a, -1))
     middle = 0.5 * (nodes.positions[a] + nodes.positions[b])
     return np.where((free >= 0)[:, None], nodes.positions[np.maximum(free, 0)], middle)
-
-
-def unit_tube_radii(nodes: Nodes, radii: np.ndarray, units: np.ndarray) -> np.ndarray:
-    """Tube radius of each terminal unit: the radius of the element that owns its inner end.
-
-    The inner end is the one that is not free (a free end belongs to this element alone), so a
-    terminal unit continues the thickest airway there. Where only terminal units meet, the owner
-    is a terminal unit, and its own (thin default) radius is used.
-    """
-    degree = np.bincount(nodes.ends.ravel(), minlength=len(nodes.positions))
-    first, last = nodes.ends[units].T
-    inner = np.where((degree[first] == 1) & (degree[last] != 1), last, first)
-    return radii[nodes.owner[inner]]

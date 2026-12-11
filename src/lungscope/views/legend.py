@@ -4,7 +4,8 @@ Below the bar, a slider chooses the value window: only the elements whose values
 are drawn, and the parts of the bar outside it are shaded. A switch in the top right corner turns
 the dynamic range on or off: with it the colors span the values drawn now, those of the shown time
 step (in the input mode: sample) within the window (see ``LungScene.set_dynamic``), and so do the
-bar and its ticks; the slider keeps the whole range, which the line below it names then.
+bar and its ticks; the slider keeps the whole range, which the line below it names then. At the
+bottom, the sizes of the terminal units' spheres: the expansion their smallest and largest stand for.
 """
 
 from trame.widgets import html
@@ -22,6 +23,7 @@ SAMPLE_DYNAMIC_TIP = (  # for an input in the input mode (the legend's over_samp
     "Off: they span the values of all samples, the same in every sample."
 )
 TIP = f"(legend.over_samples ? '{SAMPLE_DYNAMIC_TIP}' : '{DYNAMIC_TIP}')"
+LARGE_DOT = 16  # pixels: the largest sphere in the legend; the smallest is legend.size.ratio of it
 
 # where the value window's ends are on the bar, in % of its width (a block per value: its edges)
 _SPAN = "(legend.range.max - legend.range.min)"
@@ -63,11 +65,16 @@ def add_legend() -> None:
 
     A gradient or one block per value, with ticks, and a swatch for each listed item, such as
     the gray of elements for which the coloring is not defined; below them the legend's ``note``,
-    if it has one, such as what the overview of a large tree draws as lines and dots.
+    if it has one, such as what the overview of a large tree draws as lines.
 
     Where the legend has a ``range``, a slider sets ``value_window`` ([first, last] in it, see
     ``LungScene.set_window``), and the switch ``dynamic_range`` is on where the legend allows it
     (``dynamic``). A ``zoomed`` bar spans the dynamic range, not the slider's.
+
+    Where the terminal units' sizes follow their expansion (``size``: title, the ``small`` and
+    ``large`` value, and the smallest size's ``ratio`` to the largest), a small and a large dot
+    stand for them while the units are shown (state ``show_units``). A legend without a
+    ``title`` has no colors to explain (the solid color) and shows the sizes alone.
     """
     tick_style = (
         "{ position: 'absolute', left: tick.pos + '%', top: 0, "
@@ -79,8 +86,9 @@ def add_legend() -> None:
     )
     shade = f"position: 'absolute', top: '-1px', bottom: '-1px', background: '{SHADE}'"
     window_shown = "legend.range && value_window"
+    sizes_shown = "legend.size && show_units"
     with v3.VCard(
-        v_if="legend",
+        v_if=f"legend && (legend.title || ({sizes_shown}))",
         classes="px-5 pt-3 pb-2",
         elevation=2,
         style="position: absolute; bottom: 20px; left: 20px; z-index: 1; width: 300px",
@@ -101,10 +109,11 @@ def add_legend() -> None:
             v3.VTooltip(activator="parent", text=(TIP,), location="top", max_width=260)
         html.Div(
             "{{ legend.title }}",
+            v_if="legend.title",
             classes="text-subtitle-2 text-center mb-1",
             style=("legend.range ? 'padding: 0 40px' : ''",),
         )
-        with html.Div(style="position: relative"):
+        with html.Div(v_if="legend.title", style="position: relative"):
             html.Div(
                 v_if="legend.gradient",
                 style=("{ background: legend.gradient, height: '12px', borderRadius: '2px' }",),
@@ -119,7 +128,7 @@ def add_legend() -> None:
                 html.Div(style=(f"{{ {shade}, left: '-1px', width: 'calc(' + {WINDOW_LEFT} + '% + 1px)' }}",))
                 html.Div(style=(f"{{ {shade}, right: '-1px', width: 'calc(' + (100 - {WINDOW_RIGHT}) + '% + 1px)' }}",))
         with (
-            html.Div(style="position: relative; height: 22px", classes="text-caption"),
+            html.Div(v_if="legend.title", style="position: relative; height: 22px", classes="text-caption"),
             html.Div(v_for="(tick, k) in legend.ticks", key="k", style=(tick_style,)),
         ):
             html.Div(style=f"width: 1px; height: 4px; background: {INK}; margin: 0 auto")
@@ -147,4 +156,19 @@ def add_legend() -> None:
         ):
             html.Span(style=(swatch_style,))
             html.Span(f"{{{{ item.label }}}}{{{{ {window_shown} && {NARROWED} ? ' (hidden)' : '' }}}}")
+        with html.Div(v_if=sizes_shown, classes="text-caption", style=("legend.title ? 'margin-top: 6px' : ''",)):
+            html.Div("{{ legend.size.title }}", classes="text-center", style="line-height: 16px")
+            with html.Div(classes="d-flex align-center justify-center", style=f"height: {LARGE_DOT + 4}px"):
+                html.Span(style=(_dot(f"{LARGE_DOT} * legend.size.ratio"),))
+                html.Span("{{ legend.size.small }}", classes="ml-2 mr-6")
+                html.Span(style=(_dot(str(LARGE_DOT)),))
+                html.Span("{{ legend.size.large }}", classes="ml-2")
         html.Div("{{ legend.note }}", v_if="legend.note", classes="text-caption mt-1", style=f"color: {MUTED}")
+
+
+def _dot(size: str) -> str:
+    """The style of a round dot ``size`` pixels wide (a JavaScript expression), for the sphere sizes."""
+    return (
+        f"{{ display: 'inline-block', width: ({size}) + 'px', height: ({size}) + 'px', "
+        f"borderRadius: '50%', background: '{MUTED}' }}"
+    )

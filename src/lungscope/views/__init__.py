@@ -12,19 +12,22 @@ Public interface
   one smoothed surface per lobe, placed by a 4 x 4 matrix per mask (mesh coordinates of a voxel
   centre); None if the masks are empty.
 - ``LungScene(mesh, times=None, quantities=(), lung=None, overview=None, inputs=(), samples=None)``:
-  the 3D scene: airway and terminal-unit tubes, joint spheres, and the translucent lung with its
-  lobes around them: ``lung`` (e.g. from ``lobe_surface``), or else an illustrative lung fitted
-  around the tree.
+  the 3D scene: airway tubes, joint spheres, a sphere for each terminal unit, and the translucent
+  lung with its lobes around them: ``lung`` (e.g. from ``lobe_surface``), or else an
+  illustrative lung fitted around the tree. A terminal unit's sphere hangs on its airway's tip,
+  and its size follows the unit's expansion V/V₀ at the shown time step, of the run the coloring
+  shows (the mean, or one sample); without an expansion all have one size.
   A tree of more than 2,000 elements is drawn as an overview instead: tubes for the 1,024
-  thickest airways, lines for the other airways and dots for the terminal units (``overview``
-  True or False decides for any tree). The camera starts in front, framed on all that is drawn;
-  on an overview, on the tree without the lung.
+  thickest airways and lines for the other airways (``overview`` True or False decides for any
+  tree). The camera starts in front, framed on all that is drawn; on an overview, on the tree
+  and its spheres without the lung.
   - What it shows: ``mesh``, ``times`` (output times in s), ``units`` (which elements are
     terminal units), ``charted`` (the quantities with every run's values, by name),
     ``has_units`` and ``has_lung``.
   - The coloring: ``options`` and ``groups`` are the "Color by" choices; ``show(name)`` colors
     by one of them and returns its legend; ``color_by`` and ``legend`` are the current ones;
-    ``changes_over_time`` tells whether the coloring follows the time step.
+    ``changes_over_time`` tells whether the coloring follows the time step, ``sizes_over_time``
+    whether the terminal units' sizes do.
   - One sample: ``runs`` are the "One sample" choices, "<name> (sample)" for each mean over the
     runs that carries every run's values, by name (the ``TimeQuantity``); they show the run
     ``run_pick`` (a position; ``samples`` are the sample ids). ``set_run(position)`` picks
@@ -32,7 +35,7 @@ Public interface
     window stays.
   - ``paint(step)`` draws a time step; ``set_units_visible`` and ``set_lung_visible`` toggle
     parts; ``element_at(event, at)`` tells which element a click hits (``at``: where the
-    pointer was in the view). The overview's lines and dots are picked within a few pixels.
+    pointer was in the view). The overview's lines are picked within a few pixels.
   - ``set_window(window)`` shows only the elements whose values reach into a value window
     (``window`` as the legend's slider gives it; ``is_window`` tells whether it is the one
     shown); hidden elements cannot be picked. ``set_dynamic(on)`` lets the colors span the
@@ -51,8 +54,10 @@ Public interface
 - ``add_scene_view(scene, click)``: the scene's view in the page, rendered in the browser
   (server rendering from the view's menu); ``click(event, moved, at)``.
 - ``add_legend()``: the legend of the coloring (state variable ``legend``); on an overview it
-  notes what is drawn as lines and dots. Its slider sets the value window (``value_window``),
-  its switch in the top right corner the dynamic range (``dynamic_range``).
+  notes what is drawn as lines. Its slider sets the value window (``value_window``), its switch
+  in the top right corner the dynamic range (``dynamic_range``). Below the colors, while the
+  terminal units are shown (``show_units``), the expansion that their smallest and largest
+  spheres stand for.
 - ``run_chart(times, runs, label, unit, revision, band="min–max")``: the plot of one element's
   runs over time, with a band of ``analysis.BANDS`` around its line (min–max around the mean, or
   quantile ranges around the median); a ``RunChart`` with ``figure`` (a Plotly figure as plain
@@ -73,11 +78,13 @@ Public interface
   ``add_sample_picker(height)``: the panel, which picks a sample (state ``input_pick``).
 - ``add_demo_view()``: the starter scene, which needs no simulation files.
 
-Modules: ``geometry`` (tubes, spheres, nodes), ``overview`` (the overview of a large tree),
+Modules: ``geometry`` (tubes, joint spheres, nodes), ``spheres`` (the terminal units' spheres,
+drawn by the GPU from one template), ``overview`` (the overview of a large tree),
 ``lung_shape`` (the lung with its lobes, from masks or illustrative), ``coloring`` ("Color by"
 choices, legends, quantities over time), ``picking`` (what a click hits: the drawn cells, or on
 an overview what is drawn within a few pixels), ``rendering`` (server images only in server
-rendering), ``updates`` (an update sends only what changed), ``update_order`` (the browser
+rendering), ``updates`` (an update sends only what changed; how the browser gets the spheres),
+``update_order`` (the browser
 applies the scene's updates one at a time, in order; with its script in ``serve/``), ``scene``,
 ``legend``, ``run_chart``, ``run_histogram`` (the histogram beside the run chart),
 ``sample_picker`` and ``demo``.

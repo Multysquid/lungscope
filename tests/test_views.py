@@ -12,6 +12,7 @@ from lungscope.analysis import TimeQuantity
 from lungscope.views.coloring import (
     DIVERGING_COLORMAP,
     FIELD_ARRAY,
+    NOT_DEFINED_COLOR,
     RANGE_QUANTILES,
     UNCERTAINTY_COLORMAP,
     EndField,
@@ -37,6 +38,7 @@ from lungscope.views.picking import ElementPicker
 from lungscope.views.run_chart import PICKED_COLOR, figure_at, run_chart, run_readout
 from lungscope.views.run_histogram import histogram_at
 from lungscope.views.scene import LungScene, _field
+from lungscope.views.spheres import LARGEST, SMALLEST, UnitSpheres, sphere_colors
 
 
 @pytest.fixture
@@ -50,24 +52,35 @@ def tree() -> pv.UnstructuredGrid:
     return mesh
 
 
-def test_terminal_units_are_tubes_like_their_airway(tree):
-    units = build_geometry(tree).units
-    assert set(np.unique(units.cell_data["element_index"])) == {1}
-    bounds = np.reshape(units.bounds, (3, 2))  # x, y, z: lowest and highest
-    # the radius of the airway it continues, and its own length: no sphere of its volume
-    np.testing.assert_allclose(bounds[:2], [[-2.0, 2.0], [-2.0, 2.0]], atol=0.05)
-    np.testing.assert_allclose(bounds[2], [-15.0, -10.0], atol=1e-6)
+def test_terminal_units_are_spheres_on_their_airways_tip(tree):
+    airways = build_geometry(tree).airways  # the airway's tube and joint spheres; the unit is a sphere of its own
+    assert set(np.unique(airways.cell_data["element_index"])) == {0}
+    np.testing.assert_allclose(np.reshape(airways.bounds, (3, 2))[2], [-12.6, 2.6], atol=1e-6)  # joints 1.3 x 2
+    spheres = LungScene(tree).spheres
+    np.testing.assert_array_equal(spheres.elements, [1])
+    np.testing.assert_array_equal(spheres.tips, [[0.0, 0.0, -10.0]])  # the airway's tip
+    np.testing.assert_array_equal(spheres.directions, [[0.0, 0.0, -1.0]])  # toward the unit's free end
+    # a single unit has no neighbour: the largest radius is LARGEST times its length, and without an
+    # expansion every sphere has the middle size
+    largest = LARGEST * 5.0
+    np.testing.assert_allclose(spheres.radii, [largest * (1 + SMALLEST) / 2])
+    bounds = np.reshape(spheres.bounds(), (3, 2))  # at their largest
+    np.testing.assert_allclose(bounds, [[-largest, largest], [-largest, largest], [-10.0 - 2 * largest, -10.0]])
 
 
 def test_picking_finds_the_first_element_along_the_line(tree):
     geometry = build_geometry(tree)
-    picker = ElementPicker({"airways": geometry.airways, "units": geometry.units})
+    spheres = UnitSpheres(mesh_nodes(tree, tube_radii(tree)), np.array([1]), 2.0)  # from z = -10 to -14
+    picker = ElementPicker({"airways": geometry.airways}, units=(spheres.centres(), spheres.radii, spheres.elements))
     assert picker.pick([-50, 0, -5], [50, 0, -5]) == 0  # through the airway
-    assert picker.pick([-50, 0, -14], [50, 0, -14]) == 1  # through the terminal unit
-    assert picker.pick([-50, 0, -14], [50, 0, -14], ["airways"]) is None  # units hidden
+    assert picker.pick([-50, 0, -13], [50, 0, -13]) == 1  # through the terminal unit's sphere
+    assert picker.pick([-50, 0, -13], [50, 0, -13], ["airways"]) is None  # units hidden
     assert picker.pick([0, 0, 50], [0, 0, -50]) == 0  # down the axis: the airway comes first
     assert picker.pick([0, 0, -50], [0, 0, 50]) == 1  # up the axis: the terminal unit first
     assert picker.pick([-50, 9, -5], [50, 9, -5]) is None  # beside the tree
+    picker.set_units(spheres.centres(), [0.0], spheres.elements)  # drawn with radius 0: hidden by a value window
+    assert picker.pick([-50, 0, -13], [50, 0, -13]) is None
+    assert picker.pick([0, 0, -50], [0, 0, 50]) == 0
 
 
 def test_uncertainty_colormap_runs_from_light_to_dark():
@@ -246,12 +259,15 @@ def test_a_value_window_hides_elements_of_a_tree_drawn_whole():
     ends = np.asarray(mesh.points)[np.asarray(mesh.cell_connectivity).reshape(-1, 2)]
     through = {k: [ends[k].mean(axis=0) + [0, -50, 0], ends[k].mean(axis=0) + [0, 50, 0]] for k in (0, 1)}
     assert scene.element_at({"mode": "local", "ray": through[0]}) == 0
-    units = sum(actor.mapper.dataset.n_cells for actor in scene._actors["units"])  # gray: not defined
+    spheres = scene.spheres
+    assert (spheres.radii > 0).all()  # every terminal unit, gray: radius is not defined on them
+    gray = np.asarray(pv.Color(NOT_DEFINED_COLOR).int_rgb, dtype=np.uint8)
+    np.testing.assert_array_equal(spheres.colors, np.tile(gray, (spheres.elements.size, 1)))
 
     assert scene.set_window([0.75, 0.85])["range"] == whole  # the radius 0.8 only: element 1
     drawn = np.concatenate([actor.mapper.dataset.cell_data["element_index"] for actor in scene._actors["airways"]])
     assert set(np.unique(drawn)) == {1}
-    assert scene._actors["units"] == []  # radius is not defined on terminal units: hidden too
+    assert not spheres.radii.any()  # the terminal units hidden too: drawn with radius 0
     assert scene.element_at({"mode": "local", "ray": through[0]}) is None  # hidden elements are not picked
     assert scene.element_at({"mode": "local", "ray": through[1]}) == 1
     assert scene.set_window([0.75, 0.85]) is None  # nothing changed
@@ -263,7 +279,7 @@ def test_a_value_window_hides_elements_of_a_tree_drawn_whole():
     assert scene._actors["airways"][0].mapper.lookup_table.scalar_range == pytest.approx((whole["min"], whole["max"]))
 
     scene.set_window([whole["min"], whole["max"]])  # the whole range: everything again
-    assert units > 0 and sum(actor.mapper.dataset.n_cells for actor in scene._actors["units"]) == units
+    assert (spheres.radii > 0).all()
     assert scene.element_at({"mode": "local", "ray": through[0]}) == 0
 
 
@@ -274,7 +290,7 @@ def test_the_dynamic_range_follows_the_values_of_the_time_step(tree):
     scene = LungScene(tree, times=[0.1, 0.2], quantities=[pressure])
     field = scene.fields["pressure (mean)"]
     scene.show("pressure (mean)")
-    (airway, *_), (unit, *_) = scene._painted
+    ((airway, *_),) = scene._painted
     assert scene.dynamic and scene.paint(1)["zoomed"]  # the range of step 1
     assert airway.mapper.lookup_table.scalar_range == pytest.approx(field_range(field, 1))
 
@@ -284,17 +300,18 @@ def test_the_dynamic_range_follows_the_values_of_the_time_step(tree):
     scene.set_dynamic(True)
     scene.paint(1)
 
-    cells = (airway.mapper.dataset.n_cells, unit.mapper.dataset.n_cells)
+    cells, unit = airway.mapper.dataset.n_cells, scene.spheres
     span = scene.legend["range"]
     scene.set_window([4.0, span["max"]])  # both reach into it at step 1: airway 3.25 to 4.25, unit 4.25
-    assert (airway.mapper.dataset.n_cells, unit.mapper.dataset.n_cells) == cells
+    assert airway.mapper.dataset.n_cells == cells and unit.radii[0] > 0
     assert airway.mapper.lookup_table.scalar_range[0] == pytest.approx(4.0)  # within the window
     scene.paint(0)  # neither does at step 0
-    assert airway.mapper.dataset.n_cells == unit.mapper.dataset.n_cells == 0
-    assert not airway.GetVisibility() and not unit.GetVisibility()  # parts without cells are hidden
-    assert scene.element_at({"mode": "local", "ray": [[-50, 0, -14], [50, 0, -14]]}) is None
+    assert airway.mapper.dataset.n_cells == 0 and unit.radii[0] == 0
+    assert not airway.GetVisibility()  # a part without cells is hidden; a sphere of radius 0 draws nothing
+    assert scene.element_at({"mode": "local", "ray": [[0, 0, -50], [0, 0, 50]]}) is None
     scene.paint(1)
-    assert airway.GetVisibility() and unit.GetVisibility()
+    assert airway.GetVisibility() and unit.radii[0] > 0
+    assert scene.element_at({"mode": "local", "ray": [[0, 0, -50], [0, 0, 50]]}) == 1  # up the axis: the unit
 
 
 def test_log_ticks_where_no_power_of_ten_fits():
@@ -332,16 +349,17 @@ def test_scene_colors_paints_and_picks(tree):
     assert scene.show("pressure (mean)")["title"] == "pressure [Pa]"
     assert scene.changes_over_time
     scene.paint(1)
-    (airway, *_), (unit, *_) = scene._painted
+    ((airway, *_),) = scene._painted
     values = drawn(airway)
     assert values.min() == pytest.approx(3.25) and values.max() == pytest.approx(4.25)  # p_1 to p_2
-    np.testing.assert_allclose(drawn(unit), 4.25)  # a terminal unit: its entrance value throughout
+    unit = scene.spheres  # a terminal unit: the color of its entrance value, in the airway's colors
+    np.testing.assert_array_equal(unit.colors, sphere_colors(airway.mapper.lookup_table, np.array([4.25]), 1))
 
-    click = {"mode": "local", "ray": [[-50, 0, -14], [50, 0, -14]]}  # through the terminal unit
+    click = {"mode": "local", "ray": [[0, 0, -50], [0, 0, 50]]}  # up the axis, into the terminal unit first
     assert scene.element_at(click) == 1
     scene.set_units_visible(False)
-    assert not unit.GetVisibility()
-    assert scene.element_at(click) is None
+    assert not unit.actor.GetVisibility()
+    assert scene.element_at(click) == 0  # then the airway behind it
     assert scene.element_at(None) is None
 
     assert scene.show("radius")["title"] == "radius"
@@ -352,9 +370,11 @@ def test_small_trees_are_drawn_whole(tree):
     for mesh in (tree, binary_tree(4)):  # 2 and 23 elements
         scene = LungScene(mesh)
         assert scene.overview is None
-        geometry = build_geometry(mesh)
-        for group, piece in (("airways", geometry.airways), ("units", geometry.units)):
-            assert sum(actor.mapper.dataset.n_points for actor in scene._actors[group]) == piece.n_points
+        airways = build_geometry(mesh).airways
+        assert sum(actor.mapper.dataset.n_points for actor in scene._actors["airways"]) == airways.n_points
+        units = np.flatnonzero(np.asarray(mesh.cell_data["v0"]) > 0)
+        np.testing.assert_array_equal(scene.spheres.elements, units)  # a sphere for each terminal unit
+        assert scene.spheres.points.n_points == units.size
 
 
 def test_scene_without_quantities_has_nothing_to_pick(tree):
@@ -489,9 +509,10 @@ def test_one_sample_choices_draw_one_run_like_the_mean(tree):
     assert legend["title"] == "pressure [Pa], sample 7" and scene.changes_over_time
     whole = legend["range"]  # the slider's range: that of all runs, the same for every run
     scene.paint(1)
-    (airway, *_), (unit, *_) = scene._painted
+    ((airway, *_),) = scene._painted
     assert drawn(airway).min() == pytest.approx(2.75) and drawn(airway).max() == pytest.approx(3.25)  # run 0's ends
-    np.testing.assert_allclose(drawn(unit), 3.75)  # a terminal unit: its entrance value
+    unit = scene.spheres  # a terminal unit: the color of its entrance value, 3.75
+    np.testing.assert_array_equal(unit.colors, sphere_colors(airway.mapper.lookup_table, np.array([3.75]), 1))
     scene.set_window([2.9, 10.0])
     legend = scene.set_run(1)
     assert legend["title"] == "pressure [Pa], sample 9" and scene.run_pick == 1

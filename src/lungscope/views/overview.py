@@ -1,4 +1,4 @@
-"""The overview of a large airway tree: tubes for the thickest airways, lines and dots for the rest.
+"""The overview of a large airway tree: tubes for the thickest airways, lines for the rest.
 
 Drawn whole (``build_geometry``), the 16-generation lung of 90,737 elements takes 29 M points and
 49 M triangles: the first view takes minutes, and so does every new coloring. A tree with more than
@@ -6,13 +6,12 @@ OVERVIEW_ABOVE elements (``is_large``) is therefore drawn as an overview (``buil
 - tubes: the OVERVIEW_TUBES thickest airways (among equally thick ones, those fewer hops from the
   inlet), drawn as ``build_geometry`` draws airways, with a coarser sphere (OVERVIEW_SPHERE) at
   every node one of them owns; in the 16-generation lung, the airways from 0.30 mm radius up;
-- lines: every other airway as a line between its two ends, LINE_WIDTH pixels wide;
-- dots: every terminal unit as a dot of POINT_SIZE pixels at the centre of its volume.
-Each part keeps, for every one of its points, the element and the position along it (0 at its first
-end, 1 at its last), so a quantity over time is drawn as on the whole tree: from the value at an
-airway's first end to the value at its last, and a terminal unit in the value at its entrance. A
-line's points are its airway's own two ends, at positions exactly 0 and 1, so that the browser
-interpolates from the one value to the other exactly.
+- lines: every other airway as a line between its two ends, LINE_WIDTH pixels wide.
+The terminal units are spheres, in every tree (see ``spheres``). Each part keeps, for every one of
+its points, the element and the position along it (0 at its first end, 1 at its last), so a quantity
+over time is drawn as on the whole tree: from the value at an airway's first end to the value at its
+last. A line's points are its airway's own two ends, at positions exactly 0 and 1, so that the
+browser interpolates from the one value to the other exactly.
 """
 
 from dataclasses import dataclass
@@ -30,7 +29,6 @@ from lungscope.views.geometry import (
     mesh_nodes,
     surface,
     tube_radii,
-    unit_centres,
     unit_mask,
 )
 from lungscope.views.lung_shape import Tree, analyse_tree
@@ -39,7 +37,6 @@ OVERVIEW_ABOVE = 2_000  # trees with more elements are drawn as an overview
 OVERVIEW_TUBES = 1_024  # airways drawn as tubes
 OVERVIEW_SPHERE = (16, 12)  # joint spheres of the tubes: points around and from pole to pole
 LINE_WIDTH = 1  # pixels: the other airways
-POINT_SIZE = 5  # pixels: the terminal units, square dots that stay visible on a large screen
 
 
 @dataclass
@@ -57,7 +54,6 @@ class Overview:
 
     tubes: OverviewPart | None  # cylinders of the tube airways, spheres at their nodes; with normals
     lines: OverviewPart | None  # one LINE cell per other airway, between its own two points
-    dots: OverviewPart | None  # one VERTEX cell per terminal unit, at the centre of its volume
     is_tube: np.ndarray  # per element: whether it is one of the tubes
     nodes: Nodes  # the mesh's nodes (mesh_nodes with tube_radii)
     radii: np.ndarray  # per element: tube_radii
@@ -117,13 +113,13 @@ def tube_order(airways: np.ndarray, radii: np.ndarray, hops: np.ndarray | None =
 def build_overview(
     mesh: pv.UnstructuredGrid, tree: Tree | None = None, max_tubes: int = OVERVIEW_TUBES
 ) -> Overview:
-    """The overview of a mesh of 2-point LINE cells: max_tubes airways as tubes, lines, dots.
+    """The overview of a mesh of 2-point LINE cells: max_tubes airways as tubes, the others as lines.
 
     ``tree`` is the mesh's ``analyse_tree`` if it is at hand; without it, the mesh is analysed. The
     tubes are the thickest airways, those nearest the tree's inlet first among equally thick ones
     (``tube_order``); for a mesh that is not a tree, the element order decides between them. A
     joint sphere belongs to the thickest element at its node, as in ``build_geometry``; only the
-    nodes that tubes own get one.
+    nodes that tubes own get one. The terminal units are not part of it (see ``spheres``).
     """
     if not _two_point_lines(mesh):
         raise ValueError("an overview is drawn of meshes of LINE cells only")
@@ -141,7 +137,6 @@ def build_overview(
     return Overview(
         tubes=_tubes(mesh, radii, nodes, is_tube),
         lines=_lines(ends, np.flatnonzero(~is_tube & ~is_unit)),
-        dots=_dots(nodes, np.flatnonzero(is_unit)),
         is_tube=is_tube,
         nodes=nodes,
         radii=radii,
@@ -149,24 +144,23 @@ def build_overview(
 
 
 def overview_note(overview: Overview) -> str | None:
-    """For the legend: what the overview draws as lines and as dots; None if it draws neither.
+    """For the legend: which airways the overview draws as lines; None if it draws none.
 
     Every airway thinner than the thinnest tube is drawn as a line, so the note names that radius,
     rounded down to 4 significant digits (a few lines can be as thick as the thinnest tube, where
     equally thick airways meet the cut). Where no line is thinner than the tubes (all airways
     equally thick, as in a mesh without radii), it counts the tubes instead.
     """
-    ending = ", terminal units as dots." if overview.dots is not None else "."
     if overview.lines is None:
-        return "Terminal units are drawn as dots." if overview.dots is not None else None
+        return None
     tubes = overview.radii[overview.is_tube]
     if not tubes.size:
-        return f"All airways are drawn as lines{ending}"
+        return "All airways are drawn as lines."
     cut = tubes.min()
     if overview.radii[overview.lines.element].min() < cut:
         scale = 10.0 ** (3 - np.floor(np.log10(cut)))  # 4 significant digits
-        return f"Airways of radius under {np.floor(cut * scale) / scale:.4g} are drawn as lines{ending}"
-    return f"Airways other than the {tubes.size:,} tubes are drawn as lines{ending}"
+        return f"Airways of radius under {np.floor(cut * scale) / scale:.4g} are drawn as lines."
+    return f"Airways other than the {tubes.size:,} tubes are drawn as lines."
 
 
 def _tubes(mesh: pv.UnstructuredGrid, radii: np.ndarray, nodes: Nodes, is_tube: np.ndarray) -> OverviewPart | None:
@@ -196,13 +190,3 @@ def _lines(ends: np.ndarray, airways: np.ndarray) -> OverviewPart | None:
     lines = pv.PolyData(ends[airways].reshape(-1, 3), lines=cells)
     lines.cell_data["element_index"] = airways
     return OverviewPart(lines, np.repeat(airways, 2), np.tile([0.0, 1.0], count))
-
-
-def _dots(nodes: Nodes, units: np.ndarray) -> OverviewPart | None:
-    """One dot per terminal unit, at the centre of its volume (``unit_centres``)."""
-    if units.size == 0:
-        return None
-    cells = np.column_stack([np.ones_like(units), np.arange(units.size)]).ravel()
-    dots = pv.PolyData(unit_centres(nodes, units), verts=cells)
-    dots.cell_data["element_index"] = units
-    return OverviewPart(dots, units.copy(), np.zeros(units.size))

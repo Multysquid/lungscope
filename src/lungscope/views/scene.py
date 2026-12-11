@@ -9,15 +9,20 @@ sample is drawn as a new time step is. ``add_scene_view`` puts the scene into th
 
 A large tree is drawn as an overview (see ``overview``) whose actors are made once: a new
 coloring or time step only gives them new values and a new lookup table, so their points and
-normals stay the same objects, and the browser view gets only the new values. Its lines and dots
-are too thin to be hit by a line of sight, so a click on it is picked in pixels of the view (see
+normals stay the same objects, and the browser view gets only the new values. Its lines are too
+thin to be hit by a line of sight, so a click on it is picked in pixels of the view (see
 ``picking``). A smaller tree is drawn whole, and a new coloring makes its actors anew.
+
+The terminal units are spheres in every tree (see ``spheres``), made once: each hangs on its
+airway's tip, in the coloring's color at the unit's entrance, and its size follows the unit's
+expansion at the shown time step, of the run the coloring shows (the mean, or one sample).
 
 A value window shows only the elements whose values reach into it. Parts colored point by point
 (the overview's, and a tree's drawn whole that a quantity over time colors) keep their points
 and values and draw the cells of the shown elements only (``DrawnCells``), anew whenever the
 window or, for a quantity over time, the time step changes; a part left without cells is hidden.
-A tree drawn whole in a constant coloring is drawn anew. Hidden elements cannot be picked.
+A tree drawn whole in a constant coloring is drawn anew. A terminal unit that the window hides
+gets radius 0. Hidden elements cannot be picked.
 """
 
 from collections.abc import Sequence
@@ -29,6 +34,7 @@ from trame.widgets import html
 from trame_pyvista.ui import get_viewer, plotter_ui
 
 from lungscope.analysis import SampledInput, TimeQuantity, quantile_range
+from lungscope.analysis.quantities import EXPANSION
 from lungscope.views.coloring import (
     COLORMAP,
     DIVERGING_COLORMAP,
@@ -37,6 +43,7 @@ from lungscope.views.coloring import (
     SOLID_COLOR,
     UNCERTAINTY_COLORMAP,
     EndField,
+    _fmt_range,
     color_legend,
     color_options,
     color_parts,
@@ -58,7 +65,14 @@ from lungscope.views.coloring import (
     shown_elements,
     window_values,
 )
-from lungscope.views.geometry import DrawnCells, build_geometry, unit_mask
+from lungscope.views.geometry import (
+    DrawnCells,
+    build_geometry,
+    is_line_mesh,
+    mesh_nodes,
+    tube_radii,
+    unit_mask,
+)
 from lungscope.views.lung_shape import (
     LUNG_COLOR,
     LUNG_OPACITY,
@@ -69,7 +83,6 @@ from lungscope.views.lung_shape import (
 )
 from lungscope.views.overview import (
     LINE_WIDTH,
-    POINT_SIZE,
     build_overview,
     is_large,
     overview_note,
@@ -83,6 +96,13 @@ from lungscope.views.picking import (
     remote_view,
 )
 from lungscope.views.rendering import images_only_in_server_rendering
+from lungscope.views.spheres import (
+    SMALLEST,
+    SphereSizes,
+    UnitSpheres,
+    largest_radius,
+    sphere_colors,
+)
 from lungscope.views.update_order import UpdatesInOrder
 from lungscope.views.updates import changes_only
 
@@ -101,9 +121,20 @@ POINTER_IN_VIEW = (  # where a pointer event is in the view: CSS pixels from its
 OVERVIEW_PARTS = (  # the parts of an overview: group (for the visibility switches), name, add_mesh style
     ("airways", "tubes", {"smooth_shading": True}),  # with the normals that build_overview computed
     ("airways", "lines", {"line_width": LINE_WIDTH, "lighting": False}),
-    ("units", "dots", {"point_size": POINT_SIZE, "lighting": False}),
 )
 MEAN, STD = "mean", "std"  # what of an input the input mode shows, besides a sample's position
+SIZES_ONLY = {  # a legend without colors to explain (the solid color), for the sizes of the spheres alone
+    "title": "",
+    "gradient": None,
+    "steps": [],
+    "ticks": [],
+    "items": [],
+    "range": None,
+    "classes": [],
+    "dynamic": False,
+    "zoomed": False,
+    "log_from": None,
+}
 
 
 @dataclass(frozen=True)
@@ -195,21 +226,23 @@ class LungScene:
         self.overview = build_overview(mesh, tree) if overview else None  # None: the tree is drawn whole
         self._note = None if self.overview is None else overview_note(self.overview)  # for the legend
         if self.overview is None:
-            geometry = build_geometry(mesh)
-            self.pieces = (("airways", geometry.airways), ("units", geometry.units))
-            self.has_units = geometry.units is not None
+            self.pieces = (("airways", build_geometry(mesh).airways),)
             self.picker = ElementPicker(dict(self.pieces)) if self.charted or self.inputs else None
         else:
             self.pieces = ()  # the overview's parts are drawn once, by _add_overview
-            self.has_units = self.overview.dots is not None
             self.picker = TreePicker.of(self.overview) if self.charted or self.inputs else None
+        # the terminal units' spheres, and how large they are drawn; None without terminal units
+        self.spheres, self.sizes = self._unit_spheres(quantities if over_time else ())
+        self.has_units = self.spheres is not None
         self.units_visible = self.has_units
 
         self.plotter = pv.Plotter(off_screen=True)
         self.plotter.set_background(BACKGROUND)
         # No depth peeling: on the CPU renderer (llvmpipe) it drops translucent surfaces such as the
         # lung entirely, and the light, uniform lung surfaces do not need it.
-        self._actors = {"airways": [], "units": []}
+        self._actors = {"airways": []}
+        if self.spheres is not None:
+            self.plotter.add_actor(self.spheres.actor, reset_camera=False, render=False)
         # parts colored point by point: (actor, drawn mesh, element and position per point); the
         # overview's parts, or those of a tree drawn whole that a field colors
         self._painted = []
@@ -220,6 +253,7 @@ class LungScene:
         self._window = None  # the values the value window spans; None: every element is shown
         self._shown = None  # per element: which ones the value window shows; None: all
         self._table = None  # the painted parts' lookup table: (coloring, range) it was made for
+        self._clim = None  # the values the colors span now; None: the coloring's own range
         self._drawn = None  # a tree drawn whole: for which (shown, range) its parts were made
         # what the shown field's steps are: "time" steps (show, paint) or "samples" (show_input)
         self._over = "time"
@@ -242,12 +276,17 @@ class LungScene:
             )
             self.lung_actor.SetPickable(False)  # clicks go through the lung to the airways inside
         self.has_lung = self.lung_actor is not None
-        self._front_camera(tree, None if self.overview is None else self._overview_bounds())
+        self._front_camera(tree, self._bounds())
 
     @property
     def changes_over_time(self) -> bool:
         """Whether the shown coloring changes with the time step."""
         return self._field is not None and self._over == "time"
+
+    @property
+    def sizes_over_time(self) -> bool:
+        """Whether the terminal units' spheres change their size with the time step."""
+        return self.sizes is not None and self.sizes.follow_expansion
 
     @property
     def dynamic(self) -> bool:
@@ -260,8 +299,9 @@ class LungScene:
 
         A quantity over time is drawn at the current time step (see ``paint``). The value window
         opens to the whole range again; the dynamic range stays on or off. The overview of a large
-        tree keeps its actors (see ``_recolor``), and its legend notes what it draws as lines and
-        dots (``note``).
+        tree keeps its actors (see ``_recolor``), and its legend notes what it draws as lines
+        (``note``). The terminal units' spheres take the coloring's colors, and the expansion of the
+        run it shows as their size (see ``_size_run``).
         """
         self._over = "time"
         self.color_by = name
@@ -360,13 +400,17 @@ class LungScene:
         object the hash was made for, so an array must not change after it was sent. A value
         window shows the elements whose values of this step reach into it, and the dynamic range
         spans the values of this step: returns the legend where that changed it, else None. While
-        an input is shown (``show_input``), the step is only kept for the next quantity.
+        a coloring that does not change over time is shown, such as an input (``show_input``), the
+        step only sizes the terminal units' spheres (``sizes_over_time``); in the input mode the
+        legend names the step they show.
         """
         self._step = int(step)
         if not self.changes_over_time:
-            return None
+            self._draw_units()
+            return self._resize_legend()
         self._paint_values()
         if self._window is None and not self.dynamic:
+            self._draw_units()
             return None
         before = self.legend
         self._update()
@@ -410,11 +454,56 @@ class LungScene:
         return self.legend if self._update() else None
 
     def _set_legend(self, legend: dict | None) -> dict | None:
-        """Make ``legend`` the scene's legend, with the overview's note after its own; returns it."""
+        """Make ``legend`` the scene's legend, with the overview's note after its own and the sizes
+        of the terminal units' spheres (``size``, see ``_size_legend``); returns it. Without colors
+        to explain (the solid color), the legend explains the sizes alone, where they follow the
+        expansion."""
         if legend is not None and self._note is not None:
             legend = {**legend, "note": " ".join(filter(None, (legend.get("note"), self._note)))}
+        size = self._size_legend()
+        if size is not None:
+            legend = {**(legend or SIZES_ONLY), "size": size}
         self.legend = legend
         return legend
+
+    def _size_legend(self) -> dict | None:
+        """What the spheres' sizes show (see ``SphereSizes``): the expansion, of which run, and the
+        values the smallest and the largest size stand for; None where they follow no expansion.
+
+        The input mode has no time bar, so there the legend names the time step the sizes show.
+        """
+        if not self.sizes_over_time:
+            return None
+        run = self._size_run()
+        which = f"mean of {len(self.samples)} samples" if run is None else f"sample {int(self.samples[run])}"
+        title = f"Sphere size: {EXPANSION}, {which}"
+        if self._over == "samples" and self._step < len(self.times):
+            title += f", at t = {self.times[self._step]:.2f} s"
+        small, large = _fmt_range(self.sizes.lo, self.sizes.hi)
+        return {"title": title, "small": f"≤ {small}", "large": f"≥ {large}", "ratio": SMALLEST}
+
+    def _resize_legend(self) -> dict | None:
+        """Bring the legend's entry of the spheres' sizes up to date; returns the legend where that
+        changed it (in the input mode, it names the time step), else None."""
+        if self.legend is None or "size" not in self.legend:
+            return None
+        size = self._size_legend()
+        if size == self.legend["size"]:
+            return None
+        self.legend = {**self.legend, "size": size}
+        return self.legend
+
+    def _size_run(self) -> int | None:
+        """The run whose expansion sizes the spheres, by its position; None for the mean of the runs.
+
+        That is the run the scene shows: in the input mode the sample of an input (its mean and
+        spread: the mean), else the run of a "One sample" choice; the mean for any other coloring.
+        """
+        if self._over == "samples":
+            run = None if self.input_pick in (MEAN, STD) else int(self.input_pick)
+        else:
+            run = self.run_pick if self.color_by in self.runs else None
+        return run if run is not None and 0 <= run < len(self.samples) else None
 
     def _input_legend(self, legend: dict | None) -> dict | None:
         """The legend of an input in the input mode: which sample, or the mean or spread over them.
@@ -448,9 +537,10 @@ class LungScene:
         Only the visible parts can be hit, and the lung surface never hides an element. Without
         quantities to plot there is nothing to pick.
 
-        A tree drawn whole is hit where the event's line of sight meets its drawn cells. The
-        overview of a large tree is picked in pixels of the view (``TreePicker``), so that its thin
-        lines and dots can be hit too: at the centre of the device pixel under the pointer
+        A tree drawn whole is hit where the event's line of sight meets its drawn cells or a
+        terminal unit's sphere. The overview of a large tree is picked in pixels of the view
+        (``TreePicker``), so that its thin lines can be hit too: at the centre of the device pixel
+        under the pointer
         (``pointer_view``), along the line of sight from the server's camera, which follows the
         browser's; in server rendering at the pixel of the server's image that the event names.
         """
@@ -494,18 +584,18 @@ class LungScene:
         return view.moved(*view.to_screen(ray[1])[0])
 
     def _add(self, group: str, actor) -> None:
-        if group == "units":
-            actor.SetVisibility(self.units_visible)
         self._actors[group].append(actor)
 
     def _set_visibility(self) -> None:
-        """Show the actors of the visible parts that draw something: terminal units only while they
-        are switched on, and no part whose cells the value window all hides (see ``DrawnCells``)."""
-        for group, actors in self._actors.items():
+        """Show the actors of the parts that draw something: no part whose cells the value window
+        all hides (see ``DrawnCells``), and the terminal units' spheres only while they are switched
+        on."""
+        for actors in self._actors.values():
             for actor in actors:
                 cells = self._cells.get(actor)
-                drawn = cells is None or not cells.empty
-                actor.SetVisibility(drawn and (group != "units" or self.units_visible))
+                actor.SetVisibility(cells is None or not cells.empty)
+        if self.spheres is not None:
+            self.spheres.actor.SetVisibility(self.units_visible)
 
     def _clear(self) -> None:
         """Remove the actors of a tree drawn whole."""
@@ -529,8 +619,7 @@ class LungScene:
             # a new array set on it (see paint) reaches the drawing.
             drawn = actor.mapper.dataset
             actor.mapper.dataset = drawn
-            positions = element_positions(drawn, self.mesh, at_start=group == "units")
-            self._painted.append((actor, drawn, *positions))
+            self._painted.append((actor, drawn, *element_positions(drawn, self.mesh)))
             self._cells[actor] = DrawnCells(drawn)
             self._add(group, actor)
 
@@ -584,12 +673,13 @@ class LungScene:
 
         A tree drawn whole in a constant coloring is drawn anew; parts colored point by point keep
         their actors, draw the cells of the shown elements, and get a new lookup table where the
-        range changed.
+        range changed. The terminal units' spheres are drawn as ``_draw_units`` tells.
         """
         ranges = self._ranges()
         shown = None if ranges is None else shown_elements(*ranges, self._window)
         clim = None if ranges is None else self._color_range(ranges, shown)
         self._shown = shown
+        self._clim = clim
         changed = False
         if self.overview is None and self._field is None:
             drawn = (None if shown is None else shown.tobytes(), clim)
@@ -609,6 +699,7 @@ class LungScene:
                 self._table = table
                 self._map_values(clim)
                 changed = True
+        changed |= self._draw_units()
         if self._field is not None:
             legend = field_legend(self._field, clim=clim)
             if self._over == "samples":
@@ -624,8 +715,8 @@ class LungScene:
 
         Every part draws its point array FIELD_ARRAY. The tubes are smooth-shaded with the normals
         that build_overview computed: add_mesh draws a copy of them, which becomes the mapper's
-        input, so that a new array set on it reaches the drawing. Lines and dots have no normals
-        and are not lit. Empty parts are None and get no actor.
+        input, so that a new array set on it reaches the drawing. Lines have no normals and are not
+        lit. Empty parts are None and get no actor.
         """
         for group, name, style in OVERVIEW_PARTS:
             part = getattr(self.overview, name)
@@ -692,13 +783,67 @@ class LungScene:
         self.plotter.camera_position = [tuple(focus - distance * direction), tuple(focus), tuple(up)]
         self.plotter.reset_camera(bounds=bounds)
 
-    def _overview_bounds(self) -> tuple | None:
-        """The bounds of what the overview draws: the tree without the lung around it."""
-        parts = [part.mesh for part in (self.overview.tubes, self.overview.lines, self.overview.dots) if part]
-        if not parts:
+    def _bounds(self) -> tuple | None:
+        """The bounds the camera fits: for an overview, the tree and the terminal units' spheres at
+        their largest, without the lung around them; None (everything drawn) for a tree drawn whole."""
+        if self.overview is None:
             return None
-        corners = np.array([np.reshape(part.bounds, (3, 2)) for part in parts])
+        boxes = [np.reshape(part.mesh.bounds, (3, 2)) for part in (self.overview.tubes, self.overview.lines) if part]
+        if self.spheres is not None:
+            boxes.append(np.reshape(self.spheres.bounds(), (3, 2)))
+        if not boxes:
+            return None
+        corners = np.array(boxes)
         return tuple(np.column_stack([corners[:, :, 0].min(axis=0), corners[:, :, 1].max(axis=0)]).ravel())
+
+    def _unit_spheres(self, quantities: Sequence[TimeQuantity]) -> tuple[UnitSpheres | None, SphereSizes | None]:
+        """The terminal units' spheres, and how large they are drawn (see ``SphereSizes``): by the
+        mean expansion among ``quantities``, with every run's; all of one size without it. (None,
+        None) without terminal units, and for a mesh not made of lines, which is drawn as a surface.
+        """
+        elements = np.flatnonzero(self.units)
+        if not elements.size or not is_line_mesh(self.mesh):
+            return None, None
+        nodes = mesh_nodes(self.mesh, tube_radii(self.mesh)) if self.overview is None else self.overview.nodes
+        largest = largest_radius(nodes, elements)
+        expansion = next((q for q in quantities if q.member_label == EXPANSION and not q.uncertain), None)
+        return UnitSpheres(nodes, elements, largest), SphereSizes.of(largest, elements, expansion)
+
+    def _draw_units(self) -> bool:
+        """Draw the terminal units' spheres as the scene shows them now; returns whether that changed them.
+
+        A sphere is as large as its unit's expansion at the time step, of the run that
+        ``_size_run`` names; one that the value window hides gets radius 0. It has the color of
+        the coloring's value at its unit's entrance, in the colors drawn now (``_unit_coloring``).
+        The picker takes the spheres as they are drawn.
+        """
+        spheres = self.spheres
+        if spheres is None:
+            return False
+        radii = self.sizes.radii(self._step, self._size_run())
+        if self._shown is not None:
+            radii = np.where(self._shown[spheres.elements], radii, 0.0)
+        changed = spheres.resize(radii)
+        changed |= spheres.paint(sphere_colors(*self._unit_coloring(), len(spheres.elements)))
+        if self.picker is not None:
+            self.picker.set_units(spheres.centres(), spheres.radii, spheres.elements)
+        return changed
+
+    def _unit_coloring(self) -> tuple[pv.LookupTable | None, np.ndarray | None]:
+        """The lookup table and the values that color the terminal units now; (None, None) for the
+        solid color.
+
+        As the airways are colored (see ``_map_values``), over the color range drawn now: a field
+        by a unit's value at its entrance (its first end) at the shown step, a constant coloring by
+        the unit's value, gray where it has none.
+        """
+        elements = self.spheres.elements
+        if self._field is not None:
+            values = drawn_values(self._field, self._shown_step, elements, np.zeros(len(elements)))
+            return field_lookup(self._field, clim=self._clim), values
+        if self._spec.values is not None:
+            return lookup_table(**lookup(self._spec, self._clim)), point_values(self._spec, elements)
+        return None, None
 
 
 def add_scene_view(scene: LungScene, click) -> None:
