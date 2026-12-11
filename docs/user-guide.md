@@ -8,8 +8,9 @@ installation.
 ![LungScope with the 4-generation study and the popup of a terminal unit](images/viewer.png)
 
 *The 4-generation study at t = 0.50 s, colored by the expansion V/V₀ of sample
-3. The popup shows the 12 runs of terminal unit 15 with their quantile band,
-sample 3 in orange, and a histogram of the runs' values at that time.*
+3, which also sizes the terminal units' spheres. The popup shows the 12 runs of
+terminal unit 15 with their quantile band, sample 3 in orange, and a histogram
+of the runs' values at that time.*
 
 ## Starting
 
@@ -59,6 +60,16 @@ between rendering in the browser (the default) and rendering on the server
 A click on an airway or a terminal unit, without dragging, opens its popup.
 Elements for which the coloring has no value are gray, e.g. the airways for the
 expansion, which only terminal units have.
+
+Each terminal unit is a sphere that hangs on the tip of its airway. Its size
+follows the unit's expansion V/V₀ at the time step shown, so the spheres grow
+and shrink as the lung breathes. The smallest size stands for the 1st
+percentile of the expansion over all samples and time steps, the largest for
+the 99th, and values beyond take the end sizes, so a size means the same
+expansion at every step and in every sample. With a "One sample" coloring the
+sizes follow that sample's expansion, otherwise the mean over the samples.
+Without an expansion, as for a single model (`--mesh`), all spheres have one
+size.
 
 ## Color by
 
@@ -114,6 +125,10 @@ elements "not defined for this element".
   value window. Off, they span the whole range of all time steps, so that a
   color means the same value at every step. While the bar spans less than the
   whole range, the line under the slider also names the whole range.
+- The last row is the **sphere size**: whose expansion sizes the terminal
+  units (the mean of the samples or one sample), and the expansion that the
+  smallest and the largest sphere stand for. It shows while the terminal units
+  do, also with a solid color.
 
 ## The popup
 
@@ -167,6 +182,9 @@ one sample at a time:
   the samples while the chart has the focus.
 - A click on an element opens a popup with its value in every sample, their mean
   and a band of one standard deviation around it.
+- The terminal units' spheres show the expansion of the picked sample (for the
+  mean and std rows, of the mean) at the time step that the output mode shows,
+  as the legend's last row says.
 - Picking a sample here also picks it for the "One sample" colorings, and the
   other way round. Each mode has its own dynamic range, which starts off in the
   input mode, so that the colors span all samples. The output mode keeps its
@@ -175,9 +193,12 @@ one sample at a time:
 ## Large trees and CT lobes
 
 A tree of more than 2,000 elements, such as a 16-generation lung of about
-90,000, is drawn as an overview: the 1,024 thickest airways as tubes, the other
-airways as lines and the terminal units as dots, as the legend notes. A click
-picks lines and dots within a few pixels.
+90,000, is drawn as an overview: the 1,024 thickest airways as tubes and the
+other airways as lines, as the legend notes. The terminal units stay spheres. A
+click picks lines and spheres within a few pixels. When the server renders the
+view, it draws the spheres of a tree with more than 2,000 terminal units
+coarser, which keeps that fast on a server that renders without a graphics
+card.
 
 Without `--lobes`, the lung around the tree is an illustrative shape fitted
 around it. `--lobes DIR` draws it from CT lobe masks: the folder holds
