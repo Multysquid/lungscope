@@ -22,11 +22,13 @@ from trame_vtk.modules.vtk.serializers import (
 )
 from trame_vtk.modules.vtk.serializers import data as trame_vtk_data
 from trame_vtk.modules.vtk.serializers import helpers as trame_vtk_helpers
-from trame_vtk.modules.vtk.serializers.utils import reference_id
+from trame_vtk.modules.vtk.serializers.utils import reference_id, wrap_id
+from vtkmodules.vtkRenderingCore import vtkGlyph3DMapper
 
 from lungscope.analysis import TimeQuantity
 from lungscope.views import LungScene, add_scene_view, updates
 from lungscope.views.lung_shape import LUNG_OPACITY
+from lungscope.views.spheres import COLOR_ARRAY, DIRECTION_ARRAY, RADIUS_ARRAY
 
 
 def small_tree() -> pv.UnstructuredGrid:
@@ -160,7 +162,7 @@ def test_a_part_shown_again_is_described_whole(page):
 
 
 def test_a_part_hidden_when_a_page_opened_is_described_whole_when_shown(page):
-    units = page.scene._actors["units"][0]
+    units = page.scene.spheres.actor
     page.scene.set_units_visible(False)
     page.scene.update_view()
     opened = page.root.get_server_state()["state"][page.key]
@@ -171,6 +173,43 @@ def test_a_part_hidden_when_a_page_opened_is_described_whole_when_shown(page):
     shown = changes(page)[-1]
     full = full_scene(page)
     assert [described(shown, part) for part in parts(units)] == [described(full, part) for part in parts(units)]
+
+
+def item_of(scene_state: dict, vtk_object) -> dict | None:
+    """The whole description a scene description gives ``vtk_object``; None if it does not describe it."""
+    wanted = reference_id(vtk_object)
+    items = [scene_state]
+    while items:
+        item = items.pop()
+        if item.get("id") == wanted:
+            return item
+        items += item.get("dependencies", [])
+    return None
+
+
+def test_the_terminal_units_go_to_the_browser_as_a_glyph_mapper(page):
+    # trame-vtk has no serializer of its own for it: the browser gets one point per unit with its
+    # radius, direction and color, and the template sphere that vtk.js draws at each
+    spheres = page.scene.spheres
+    item = item_of(full_scene(page), spheres.mapper)
+    assert item["type"] == "vtkGlyph3DMapper"
+    points_id, glyph_id = f"{item['id']}-points", f"{item['id']}-glyph"
+    assert item["calls"] == [["setInputData", [wrap_id(points_id), 0]], ["setInputData", [wrap_id(glyph_id), 1]]]
+    properties = item["properties"]
+    assert (properties["scaleArray"], properties["orientationArray"]) == (RADIUS_ARRAY, DIRECTION_ARRAY)
+    assert (properties["scaleMode"], properties["scaleFactor"]) == (vtkGlyph3DMapper.SCALE_BY_MAGNITUDE, 1.0)
+    assert properties["orient"] and properties["orientationMode"] == vtkGlyph3DMapper.DIRECTION
+    assert properties["colorByArrayName"] == COLOR_ARRAY and properties["scalarVisibility"]
+    assert properties["scalarMode"] == 3  # VTK_SCALAR_MODE_USE_POINT_FIELD_DATA
+    assert properties["colorMode"] == 0  # VTK_COLOR_MODE_DEFAULT: unsigned chars are drawn as colors
+    points, glyph = (next(data for data in item["dependencies"] if data["id"] == i) for i in (points_id, glyph_id))
+    fields = {field["name"]: field for field in points["properties"]["fields"]}
+    assert set(fields) == {RADIUS_ARRAY, DIRECTION_ARRAY, COLOR_ARRAY}
+    assert fields[COLOR_ARRAY]["dataType"] == "Uint8Array" and fields[COLOR_ARRAY]["numberOfComponents"] == 3
+    assert points["properties"]["points"]["size"] == 3 * spheres.elements.size
+    template = spheres.glyph  # the sphere the browser draws at every unit, with its normals for smooth shading
+    assert glyph["properties"]["points"]["size"] == 3 * template.GetNumberOfPoints()
+    assert [field["name"] for field in glyph["properties"]["fields"]] == ["Normals"]
 
 
 def serialize_window(window, new_state=True, context=None):
@@ -203,9 +242,18 @@ def test_unchanged_cells_are_not_hashed_again(page, monkeypatch):
     hashed.clear()
     serialize_window(page.window, new_state=False, context=context)
     assert hashed == []  # nothing changed: nothing is hashed again
+    colors = page.scene.spheres.colors
     page.scene.paint(1)
     serialize_window(page.window, new_state=False, context=context)
-    assert len(hashed) == len(page.scene._painted)  # only each painted part's new values
+    # only each painted part's new values: the terminal units keep their size (no expansion) and their color,
+    # the lowest of the step's range at both steps
+    np.testing.assert_array_equal(page.scene.spheres.colors, colors)
+    assert len(hashed) == len(page.scene._painted)
+    hashed.clear()
+    page.scene.paint(2)
+    serialize_window(page.window, new_state=False, context=context)
+    assert not np.array_equal(page.scene.spheres.colors, colors)
+    assert len(hashed) == len(page.scene._painted) + 1  # and the units' new colors
 
 
 def test_trame_vtks_own_serializer_hashes_unchanged_cells_again(page, monkeypatch):

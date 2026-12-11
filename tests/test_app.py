@@ -24,8 +24,8 @@ from lungscope.views.coloring import (
     field_range,
     field_values,
 )
-from lungscope.views.overview import POINT_SIZE
 from lungscope.views.picking import ViewPoint
+from lungscope.views.spheres import sphere_colors
 
 THROUGH_AIRWAY_1 = {"mode": "local", "ray": [[2.5, -50, -12.5], [2.5, 50, -12.5]]}  # (0,0,-10)-(5,0,-15)
 THROUGH_UNIT_3 = {"mode": "local", "ray": [[6.5, -50, -16.5], [6.5, 50, -16.5]]}  # (5,0,-15)-(7,0,-17)
@@ -307,12 +307,19 @@ def test_a_large_trees_overview_shows_one_sample():
     state = server.state
     send(state, color_by="expansion (sample)", time_index=2, run_pick=1)
     assert state.legend["title"] == "expansion V/V₀, sample 1"
-    np.testing.assert_array_equal(scene._field.start, scene.runs["expansion (sample)"].members[1])
+    assert state.legend["size"]["title"] == "Sphere size: expansion V/V₀, sample 1"  # the sizes show it too
+    expansion = scene.runs["expansion (sample)"].members[1]
+    np.testing.assert_array_equal(scene._field.start, expansion)
     values = drawn(scene)
     for got, (_, _, element, position) in zip(values, scene._painted, strict=True):
         np.testing.assert_allclose(got, end_field_values(scene._field, 2, element, position))
-    tubes, lines, dots = values
-    assert np.isnan(tubes).all() and np.isnan(lines).all() and np.isfinite(dots).all()
+    tubes, lines = values
+    assert np.isnan(tubes).all() and np.isnan(lines).all()  # the airways have no expansion
+    spheres, table = scene.spheres, scene._painted[0][0].mapper.lookup_table
+    units = spheres.elements
+    np.testing.assert_array_equal(spheres.colors, sphere_colors(table, expansion[2, units], len(units)))
+    np.testing.assert_array_equal(spheres.radii, scene.sizes.radii(2, 1))  # run 1 at step 2
+    assert not np.array_equal(spheres.radii, scene.sizes.radii(2))  # not the mean's
 
 
 def test_the_expansion_colors_the_terminal_units_and_a_click_plots_their_runs():
@@ -353,9 +360,9 @@ def test_the_expansion_colors_the_terminal_units_and_a_click_plots_their_runs():
     assert state.pick["missing"] == "The expansion V/V₀ is not defined for this element."
 
 
-def test_a_large_trees_dots_take_the_expansion():
-    """An overview draws the terminal units as dots: they show the expansion, its tubes and lines
-    (the airways) are not defined."""
+def test_a_large_trees_units_take_the_expansion():
+    """An overview draws the terminal units as spheres: they show the expansion in their color and
+    size; its tubes and lines (the airways) are not defined."""
     server = get_server("test_large_expansion", client_type="vue3")
     study = with_volumes(tree_study())
     scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
@@ -368,9 +375,14 @@ def test_a_large_trees_dots_take_the_expansion():
     values = drawn(scene)
     for got, (_, _, element, position) in zip(values, scene._painted, strict=True):
         np.testing.assert_allclose(got, end_field_values(field, 2, element, position))
-    tubes, lines, dots = values
-    assert np.isnan(tubes).all() and np.isnan(lines).all() and np.isfinite(dots).all()
+    tubes, lines = values
+    assert np.isnan(tubes).all() and np.isnan(lines).all()
     assert all(actor.GetVisibility() for actor, *_ in scene._painted)
+    spheres, table = scene.spheres, scene._painted[0][0].mapper.lookup_table
+    units = spheres.elements
+    np.testing.assert_array_equal(spheres.colors, sphere_colors(table, field.start[2, units], len(units)))
+    np.testing.assert_array_equal(spheres.radii, scene.sizes.radii(2))  # the mean at step 2
+    assert spheres.actor.GetVisibility()
     unit = int(np.flatnonzero(scene.units)[0])
     send(state, pick_element=unit)
     assert state.pick["subtitle"] == "expansion V/V₀ of 2 runs" and state.pick_chart["data"]
@@ -384,8 +396,11 @@ def test_time_step_recolors_and_switches_hide():
     for got, (_, _, element, position) in zip(drawn(scene), scene._painted, strict=True):
         np.testing.assert_allclose(got, end_field_values(scene.fields["pressure (mean)"], 2, element, position))
 
+    click(server, THROUGH_UNIT_3)
+    assert state.pick_element == 3
+    send(state, pick=None, pick_element=None)
     send(state, show_units=False)
-    assert not any(actor.GetVisibility() for actor in scene._actors["units"])
+    assert not scene.spheres.actor.GetVisibility()
     click(server, THROUGH_UNIT_3)  # hidden terminal units cannot be picked
     assert state.pick_element is None
     assert scene.has_lung
@@ -487,29 +502,30 @@ def test_a_value_window_on_a_large_tree_keeps_its_actors_and_draws_fewer_cells()
     state = server.state
     send(state, color_by="radius")
     actors = list(scene.plotter.renderer.actors.values())
-    (tubes, *_), (lines, *_), (dots, *_) = scene._painted
-    points = [actor.mapper.dataset.n_points for actor in (tubes, lines, dots)]
+    (tubes, *_), (lines, *_) = scene._painted
+    spheres = scene.spheres
+    points = [actor.mapper.dataset.n_points for actor in (tubes, lines)]
     radii = scene.overview.radii
     thick = float(radii[scene.overview.is_tube].min())  # the tubes only
     slide(state, scene, [thick, state.legend["range"]["max"]])
     assert all(a is b for a, b in zip(scene.plotter.renderer.actors.values(), actors, strict=True))
-    assert [actor.mapper.dataset.n_points for actor in (tubes, lines, dots)] == points  # the points stay
+    assert [actor.mapper.dataset.n_points for actor in (tubes, lines)] == points  # the points stay
     assert lines.mapper.dataset.n_cells == np.count_nonzero(radii[scene.overview.lines.element[0::2]] >= thick)
-    assert dots.mapper.dataset.n_cells == 0  # radius is not defined on terminal units
-    assert not dots.GetVisibility() and tubes.GetVisibility()  # trame-vtk would drop a part without cells
+    assert not spheres.radii.any()  # radius is not defined on terminal units: drawn with radius 0
+    assert tubes.GetVisibility()  # trame-vtk would drop a part without cells
     send(state, show_units=False)
     send(state, show_units=True)
-    assert not dots.GetVisibility()  # the switch shows the terminal units the window shows, none
+    assert not spheres.radii.any()  # the switch shows the terminal units the window shows, none
     event, at = pointing_at(scene, [0.0, 0.0, -5.0])
     click(server, event, at=at)
     assert state.pick["title"] == "Airway 0 · generation 0"
     send(state, pick=None, pick_element=None)
-    event, at = pointing_at(scene, scene.overview.dots.mesh.points[0])
-    assert not scene.units[scene.element_at(event, at) or 0]  # the hidden dot is not picked
+    event, at = pointing_at(scene, spheres.centres(np.full(spheres.elements.size, spheres.largest))[0])
+    assert not scene.units[scene.element_at(event, at) or 0]  # the hidden unit is not picked
 
     send(state, color_by="generation")  # the window opens again: every cell is drawn
     assert lines.mapper.dataset.n_cells == scene.overview.lines.mesh.n_cells
-    assert dots.mapper.dataset.n_cells == scene.overview.dots.mesh.n_cells and dots.GetVisibility()
+    assert (spheres.radii > 0).all() and spheres.actor.GetVisibility()
 
 
 def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
@@ -521,9 +537,9 @@ def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
     server.state.ready()
     state = server.state
     assert scene.overview is not None
-    assert state.legend["note"] == "Airways of radius under 0.06884 are drawn as lines, terminal units as dots."
+    assert state.legend["note"] == "Airways of radius under 0.06884 are drawn as lines."
     actors = list(scene.plotter.renderer.actors.values())
-    assert len(actors) == 4  # tubes, lines, dots and the lung
+    assert len(actors) == 4  # tubes, lines, the terminal units' spheres and the lung
     send(state, color_by="pressure (mean)")
     send(state, time_index=2)
     for got, (_, _, element, position) in zip(drawn(scene), scene._painted, strict=True):
@@ -536,45 +552,40 @@ def test_a_large_tree_keeps_its_actors_when_the_coloring_changes():
     assert state.pick["title"] == "Airway 0 · generation 0"
     assert scene.element_at(event) == 0  # without where the pointer was: where the event's line of sight runs
     send(state, show_units=False)
-    assert not any(actor.GetVisibility() for actor in scene._actors["units"])
+    assert not scene.spheres.actor.GetVisibility()
 
 
-def test_a_click_beside_everything_drawn_picks_the_dot_under_the_pointer():
+def test_a_click_where_the_browser_drew_nothing_picks_what_is_under_the_pointer():
     # A click where the browser drew nothing comes without an event: the line of sight runs through where
-    # the pointer was, from the server's camera, and the dot is under the pointer.
+    # the pointer was, from the server's camera. With an event, the event's line of sight picks alike.
     server = get_server("test_large_click", client_type="vue3")
     study = tree_study(unit_length=3.0)
+    # binary_tree's units end close together, so their spheres are small: smaller than the joint
+    # spheres of the deepest airways, where they hang. Thin airways let them stand out.
+    study = study.assign_coords(radius=0.02 * study["radius"])
     scene = LungScene(entity_mesh(study), study["time"].values, time_quantities(study))
     build_viewer(server, scene, "tree (2 samples)")
     server.state.ready()
     state = server.state
     inner, tip = study["endpoints"].values[2047]  # the first terminal unit, on airway 1023
     out = (tip - inner) / np.linalg.norm(tip - inner)
-    # The browser's camera, zoomed in from beyond the unit's tip. The server's camera follows it, set
-    # the way trame-vtk sets it (VTK's setters, which leave the clipping range as it was).
+    # The browser's camera, zoomed in on the unit's sphere, which hangs on the airway's tip (inner), from
+    # beyond it. The server's camera follows it, set the way trame-vtk sets it (VTK's setters, which
+    # leave the clipping range as it was).
     camera = scene.plotter.camera
-    camera.SetPosition(*(tip + 10 * out))
-    camera.SetFocalPoint(*tip)
+    camera.SetPosition(*(inner + 2 * out))
+    camera.SetFocalPoint(*inner)
     camera.SetViewUp(*np.cross(out, np.eye(3)[np.argmin(np.abs(out))]))
     middle = [400.0, 300.0, *VIEW]  # the middle of the view
     click(server, None, at=middle)
     assert state.pick["title"] == "Terminal unit 2047"
     send(state, pick=None, pick_element=None)
-    # 1.75 CSS px right of and below the dot's centre, the pointer is on a pixel the dot covers: its centre
-    # is 1.5 px off, within POINT_SIZE / 2. On a screen of 2 device pixels per CSS pixel the dot is half as
-    # wide, and the centre of the pixel under the pointer is 3.5 device px off: the dot leaves that pixel
-    # to the airway behind it. Where the browser drew something, its event's line of sight runs through
-    # the pointer itself, not through the centre of the pixel it is on: where the pointer was decides.
-    assert 1.5 < POINT_SIZE / 2 < 3.5
-    beside = [401.75, 301.75, *VIEW]
-    near, far = ViewPoint.of(camera, *beside).sight()
-    for event in (None, {"mode": "local", "ray": [near.tolist(), far.tolist()]}):
-        for ratio, title in ((1, "Terminal unit 2047"), (2, "Airway 1023 · generation 10")):
-            click(server, event, at=[*beside, ratio])
-            assert state.pick["title"] == title
-            send(state, pick=None, pick_element=None)
+    near, far = ViewPoint.of(camera, *middle).sight()
+    click(server, {"mode": "local", "ray": [near.tolist(), far.tolist()]}, at=middle)  # where the browser drew it
+    assert state.pick["title"] == "Terminal unit 2047"
+    send(state, pick=None, pick_element=None)
     send(state, show_units=False)
-    click(server, None, at=middle)  # the hidden dot cannot be picked: the airway behind it, which it hangs on
+    click(server, None, at=middle)  # the hidden unit cannot be picked: the airway behind it, which it hangs on
     assert state.pick["title"] == "Airway 1023 · generation 10"
     send(state, pick=None, pick_element=None)
     click(server, None)  # where the click was is not known
@@ -608,8 +619,8 @@ def test_a_large_tree_is_picked_alike_in_server_rendering():
     assert state.pick["title"] == "Airway 0 · generation 0"
     rng = np.random.default_rng(0)
     lines = 0.5 * (overview.lines.mesh.points[0::2] + overview.lines.mesh.points[1::2])
-    dots = overview.dots.mesh.points
-    targets = [[0.0, 0.0, -5.0], *lines[rng.choice(len(lines), 20)], *dots[rng.choice(len(dots), 20)]]
+    units = scene.spheres.centres()
+    targets = [[0.0, 0.0, -5.0], *lines[rng.choice(len(lines), 20)], *units[rng.choice(len(units), 20)]]
     kinds = set()
     for show_units in (True, False):
         send(state, show_units=show_units)
@@ -619,9 +630,9 @@ def test_a_large_tree_is_picked_alike_in_server_rendering():
             assert element == scene.element_at(None, at) == scene.element_at(event)  # the event alone tells it too
             assert element is not None or not show_units
             if element is not None:
-                kinds.add("dot" if scene.units[element] else "tube" if overview.is_tube[element] else "line")
+                kinds.add("unit" if scene.units[element] else "tube" if overview.is_tube[element] else "line")
                 assert show_units or not scene.units[element]  # hidden terminal units are never picked
-    assert kinds == {"tube", "line", "dot"}
+    assert kinds == {"tube", "line", "unit"}
 
 
 def test_playback_runs_to_the_last_step_and_stops():

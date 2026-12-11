@@ -1,18 +1,19 @@
 """Which element a click in the 3D view hits.
 
 A tree drawn whole is hit where the line of sight first meets its drawn cells (``ElementPicker``).
-The overview of a large tree (see ``overview``) draws most airways as lines one pixel wide and the
-terminal units as dots POINT_SIZE pixels wide, too thin to be hit by a line of sight. ``TreePicker``
-therefore counts how far the shapes are from the line of sight in pixels of the view: it takes the
-front-most element drawn under the pointer, else the nearest one within PICK_PIXELS.
+The overview of a large tree (see ``overview``) draws most airways as lines one pixel wide, too
+thin to be hit by a line of sight. ``TreePicker`` therefore counts how far the shapes are from the
+line of sight in pixels of the view: it takes the front-most element drawn under the pointer, else
+the nearest one within PICK_PIXELS. The terminal units are spheres in every tree (see ``spheres``),
+whose size changes with the time step: both pickers take them as they are drawn (``set_units``).
 
 The browser draws the view in device pixels, devicePixelRatio of them per CSS pixel, and the
-pointer is on one of them. GL draws a dot as a square and a line as a band one pixel wide between
-its ends, and a pixel shows what covers it. A click on the overview is therefore picked at the
-centre of the device pixel under the pointer, along the line of sight from the server's camera,
-which follows the browser's (``pointer_view``); in server rendering, at the centre of the pixel of
-the server's image under it (``remote_view``). Only the geometry handed to a picker can be hit, so
-the lung surface drawn around the tree never hides an element.
+pointer is on one of them. GL draws a line as a band one pixel wide between its ends, and a pixel
+shows what covers it. A click on the overview is therefore picked at the centre of the device pixel
+under the pointer, along the line of sight from the server's camera, which follows the browser's
+(``pointer_view``); in server rendering, at the centre of the pixel of the server's image under it
+(``remote_view``). Only the geometry handed to a picker can be hit, so the lung surface drawn around
+the tree never hides an element.
 """
 
 from collections.abc import Iterable
@@ -25,12 +26,12 @@ from vtkmodules.vtkCommonCore import reference, vtkIdList, vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
 
 from lungscope.views.geometry import SPHERE_SCALE
-from lungscope.views.overview import LINE_WIDTH, POINT_SIZE, Overview
+from lungscope.views.overview import LINE_WIDTH, Overview
 
 TOLERANCE = 1e-6  # for the line-cell intersection tests
 PICK_PIXELS = 4  # CSS pixels: with nothing drawn under the pointer, the nearest element this near is picked
 EDGE = 1e-6  # pixels: a position this little before a pixel's edge is on that pixel (CSS pixels x ratio round off)
-TUBES, SPHERES, LINES, DOTS = range(4)  # the kinds of shapes TreePicker measures
+TUBES, SPHERES, LINES, UNITS = range(4)  # the kinds of shapes TreePicker measures: units are spheres too
 
 
 @dataclass(frozen=True)
@@ -146,9 +147,13 @@ def _centre(position: float) -> float:
 
 
 class ElementPicker:
-    """Finds the element under a click; pieces carry ``element_index`` per cell (build_geometry)."""
+    """Finds the element under a click; pieces carry ``element_index`` per cell (build_geometry).
 
-    def __init__(self, pieces: dict[str, pv.PolyData | None]) -> None:
+    The terminal units are the piece "units": spheres (centres, radii, elements), as they are drawn
+    now (``set_units``); a sphere of radius 0 is not drawn.
+    """
+
+    def __init__(self, pieces: dict[str, pv.PolyData | None], units=None) -> None:
         self._pieces = {}
         for name, piece in pieces.items():
             if piece is None or piece.n_cells == 0:
@@ -157,16 +162,24 @@ class ElementPicker:
             locator.SetDataSet(piece)
             locator.BuildLocator()
             self._pieces[name] = (locator, np.asarray(piece.cell_data["element_index"]))
+        self._units = None if units is None else _arrays(*units)
+
+    def set_units(self, centres, radii, elements) -> None:
+        """The terminal units' spheres as they are drawn now: centres, radii (0: not drawn), elements."""
+        self._units = _arrays(centres, radii, elements)
 
     def pick(self, near, far, pieces: Iterable[str] | None = None, shown: np.ndarray | None = None) -> int | None:
-        """Element of the first cell on the line from ``near`` to ``far`` (world coordinates).
+        """Element of the first cell or sphere on the line from ``near`` to ``far`` (world coordinates).
 
         Only the named pieces (all by default) can be hit, and only the elements that ``shown``
         marks (per element; all for None); None if the line misses them.
         """
+        pieces = None if pieces is None else list(pieces)
         names = list(self._pieces) if pieces is None else [name for name in pieces if name in self._pieces]
         start, stop = [float(v) for v in near], [float(v) for v in far]
         best, first = None, np.inf
+        if pieces is None or "units" in pieces:
+            best, first = self._first_unit(start, stop, shown)
         for name in names:
             locator, element = self._pieces[name]
             if shown is None:
@@ -189,41 +202,63 @@ class ElementPicker:
                 best, first = int(hits[k]), float(t[k])
         return best
 
+    def _first_unit(self, start, stop, shown) -> tuple[int | None, float]:
+        """The first terminal unit's sphere on the line and where the line enters it (0 at ``start``,
+        1 at ``stop``); (None, inf) if the line meets none of those drawn and shown."""
+        if self._units is None:
+            return None, np.inf
+        start, sight = np.asarray(start), np.subtract(stop, start)
+        length = float(np.linalg.norm(sight))
+        if not length > 0:
+            return None, np.inf
+        elements, gap, depth = _unit_gaps(start, sight, length, *self._units)
+        hit = (gap == 0) & (depth <= length)
+        if shown is not None:
+            hit &= np.asarray(shown)[elements]
+        if not hit.any():
+            return None, np.inf
+        k = int(np.argmin(np.where(hit, depth, np.inf)))
+        return int(elements[k]), float(depth[k] / length)
+
 
 class TreePicker:
     """Finds the element under a click on the overview of a large tree, from its shapes, in numpy.
 
     The shapes are those the overview draws: a capped cylinder for each tube airway, a sphere at
     each of their joints (which belongs to the element that owns the joint), a line segment for
-    each other airway and a point for each terminal unit. ``tubes`` are given as (ends (n, 2, 3),
-    radii, elements), ``spheres`` as (centres, radii, elements), ``lines`` as (ends (n, 2, 3),
-    elements) and ``dots`` as (points, elements); None where there are none. Tubes, spheres and
-    lines are the "airways", dots the "units". A pick measures every shape at once, so it takes the
-    same time however far the view is zoomed in.
+    each other airway, and the terminal units' spheres. ``tubes`` are given as (ends (n, 2, 3),
+    radii, elements), ``spheres`` and ``units`` as (centres, radii, elements), ``lines`` as (ends
+    (n, 2, 3), elements); None where there are none. Tubes, spheres and lines are the "airways".
+    The units change with the time step and are set as they are drawn (``set_units``); a unit of
+    radius 0 is not drawn. A pick measures every shape at once, so it takes the same time however
+    far the view is zoomed in.
     """
 
-    def __init__(self, tubes=None, spheres=None, lines=None, dots=None) -> None:
+    def __init__(self, tubes=None, spheres=None, lines=None, units=None) -> None:
         self._tubes = None
         if tubes is not None:
             ends, radii, elements = tubes
             self._tubes = (*_segments(ends, elements), np.asarray(radii, dtype=float))
         self._spheres = None if spheres is None else _arrays(*spheres)
         self._lines = None if lines is None else _segments(*lines)
-        self._dots = None if dots is None else _arrays(*dots)
+        self._units = None if units is None else _arrays(*units)
+
+    def set_units(self, centres, radii, elements) -> None:
+        """The terminal units' spheres as they are drawn now: centres, radii (0: not drawn), elements."""
+        self._units = _arrays(centres, radii, elements)
 
     @classmethod
     def of(cls, overview: Overview) -> "TreePicker":
-        """The picker of the shapes an overview draws."""
+        """The picker of the shapes an overview draws; its terminal units come with ``set_units``."""
         nodes, radii = overview.nodes, overview.radii
         tubes = np.flatnonzero(overview.is_tube)
         joints = np.flatnonzero(overview.is_tube[nodes.owner])
         owner = nodes.owner[joints]
-        lines, dots = overview.lines, overview.dots
+        lines = overview.lines
         return cls(
             tubes=(nodes.positions[nodes.ends[tubes]], radii[tubes], tubes) if tubes.size else None,
             spheres=(nodes.positions[joints], SPHERE_SCALE * radii[owner], owner) if joints.size else None,
             lines=(np.reshape(lines.mesh.points, (-1, 2, 3)), lines.element[0::2]) if lines else None,
-            dots=(dots.mesh.points, dots.element) if dots else None,
         )
 
     def pick(
@@ -238,8 +273,8 @@ class TreePicker:
         The line of sight runs through the point, between the near and the far clipping plane
         (``ViewPoint.sight``). A shape's distance from it counts in pixels of the view at the
         shape's own depth, and a shape that the line passes through is 0 pixels away. The
-        front-most element drawn under the point is taken: a tube or joint sphere that the line
-        passes through, or a line or dot where GL draws one on the pixel whose centre is the point
+        front-most element drawn under the point is taken: a tube or sphere that the line passes
+        through, or a line where GL draws one on the pixel whose centre is the point
         (``_drawn_under``). If there is none, the nearest element within ``reach`` CSS pixels is
         taken (the front-most of equally near ones), else None. Only the named parts can be hit
         ("airways", "units"; all by default), and only the elements that ``shown`` marks (per
@@ -260,8 +295,8 @@ class TreePicker:
                 measured.append((SPHERES, *_sphere_gaps(start, sight, length, *self._spheres)))
             if self._lines is not None:
                 measured.append((LINES, *_segment_gaps(start, sight, length, *self._lines)))
-        if "units" in names and self._dots is not None:
-            measured.append((DOTS, *_point_gaps(start, sight, length, *self._dots)))
+        if "units" in names and self._units is not None:
+            measured.append((UNITS, *_unit_gaps(start, sight, length, *self._units)))
         if not measured:
             return None
         kind = np.concatenate([np.full(len(shapes[1]), shapes[0]) for shapes in measured])
@@ -274,7 +309,7 @@ class TreePicker:
         pixels[~((depth >= 0) & (depth <= length))] = np.inf  # only shapes between near and far
         if shown is not None:
             pixels[~np.asarray(shown)[elements]] = np.inf  # and only the elements drawn
-        under = (kind <= SPHERES) & (pixels == 0)  # tubes and spheres that the line of sight passes through
+        under = (kind != LINES) & (pixels == 0)  # tubes and spheres that the line of sight passes through
         under |= self._drawn_under(view, kind, index, pixels)
         if under.any():
             return int(elements[np.argmin(np.where(under, depth, np.inf))])
@@ -285,16 +320,11 @@ class TreePicker:
         return None
 
     def _drawn_under(self, view: ViewPoint, kind: np.ndarray, index: np.ndarray, pixels: np.ndarray) -> np.ndarray:
-        """Which of the measured shapes are lines and dots that GL draws on the pixel whose centre is
-        the view's point: a dot is a square POINT_SIZE pixels wide around it (GL draws no round
-        points), a line covers the pixel as ``_line_covers`` tells. Only shapes this near the line
-        of sight (``pixels``) can be."""
+        """Which of the measured shapes are lines that GL draws on the pixel whose centre is the
+        view's point, as ``_line_covers`` tells. Only lines this near the line of sight (``pixels``)
+        can be."""
         under = np.zeros(len(kind), dtype=bool)
         centre = np.array([view.x, view.y])
-        near = (kind == DOTS) & (pixels < POINT_SIZE)  # a square's corner is POINT_SIZE / sqrt(2) away
-        if near.any():
-            screen = view.to_screen(self._dots[0][index[near]])
-            under[near] = np.all(np.abs(screen - centre) < POINT_SIZE / 2, axis=1)
         near = np.flatnonzero((kind == LINES) & (pixels < LINE_WIDTH))
         if near.size:
             first, axis = self._lines[0][index[near]], self._lines[1][index[near]]
@@ -345,7 +375,7 @@ def _segment_gaps(start, sight, length, first, axis, length2, elements) -> tuple
 
 
 def _point_gaps(start, sight, length, points, elements) -> tuple:
-    """Dots: the distance of each from the line of sight, and its depth along it."""
+    """Points: the distance of each from the line of sight, and its depth along it."""
     direction = sight / length
     offset = points - start
     depth = offset @ direction
@@ -361,6 +391,12 @@ def _sphere_gaps(start, sight, length, centres, radii, elements) -> tuple:
     exit_ = 2 * along - entry
     hit &= exit_ >= 0  # not behind the near end
     return elements, np.where(hit, 0.0, np.maximum(off - radii, 0.0)), np.where(hit, np.maximum(entry, 0.0), along)
+
+
+def _unit_gaps(start, sight, length, centres, radii, elements) -> tuple:
+    """Terminal units' spheres, as ``_sphere_gaps``; one of radius 0 is not drawn, and infinitely far."""
+    elements, gap, depth = _sphere_gaps(start, sight, length, centres, radii, elements)
+    return elements, np.where(radii > 0, gap, np.inf), depth
 
 
 def _tube_gaps(start, sight, length, first, axis, length2, elements, radii) -> tuple:

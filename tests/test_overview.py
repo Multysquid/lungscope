@@ -1,4 +1,4 @@
-"""The overview of large trees: which elements become tubes, lines and dots, and how they are drawn."""
+"""The overview of large trees: which elements become tubes and lines, and how they are drawn."""
 
 import itertools
 
@@ -14,12 +14,13 @@ from lungscope.views.coloring import (
     SOLID_COLOR,
     color_legend,
     color_spec,
+    drawn_values,
     end_field_values,
     field_legend,
     field_range,
     lookup,
 )
-from lungscope.views.geometry import mesh_nodes, tube_radii, unit_centres
+from lungscope.views.geometry import mesh_nodes, tube_radii
 from lungscope.views.lung_shape import analyse_tree
 from lungscope.views.overview import (
     OVERVIEW_ABOVE,
@@ -31,6 +32,7 @@ from lungscope.views.overview import (
     tube_order,
 )
 from lungscope.views.scene import LungScene
+from lungscope.views.spheres import DIRECTION_ARRAY, sphere_colors
 
 TUBE_POINTS = 96  # a capped tube of 24 sides: a ring of points at each end for its side, one for each cap
 SPHERE_POINTS = 162  # a joint sphere of 16 x 12: 16 points on each of 10 rings, and the poles
@@ -97,25 +99,25 @@ def test_equally_thick_airways_go_by_hops_from_the_inlet():
 def test_every_element_is_drawn_once_and_spheres_sit_at_the_nodes_tubes_own():
     mesh = binary_tree(11)
     overview = build_overview(mesh, max_tubes=21)
-    tubes, lines, dots = overview.tubes, overview.lines, overview.dots
+    tubes, lines = overview.tubes, overview.lines
     tube_airways = np.flatnonzero(overview.is_tube)
-    drawn = np.concatenate([tube_airways, lines.element[::2], dots.element])
+    units = np.flatnonzero(np.asarray(mesh.cell_data["v0"]) > 0)  # spheres of their own (see test_spheres)
+    drawn = np.concatenate([tube_airways, lines.element[::2], units])
     np.testing.assert_array_equal(np.sort(drawn), np.arange(mesh.n_cells))
-    np.testing.assert_array_equal(dots.element, np.flatnonzero(np.asarray(mesh.cell_data["v0"]) > 0))
     # a tube airway's points: its tube, and a sphere at every node where it is the thickest element
     owned = np.bincount(overview.nodes.owner, minlength=mesh.n_cells)
     per_element = np.bincount(tubes.element, minlength=mesh.n_cells)
     np.testing.assert_array_equal(per_element, np.where(overview.is_tube, TUBE_POINTS + SPHERE_POINTS * owned, 0))
     np.testing.assert_array_equal(np.unique(tubes.mesh.cell_data["element_index"]), tube_airways)
     assert tubes.mesh.point_data.active_normals is not None  # for smooth shading, computed here once
-    for part in (tubes, lines, dots):
+    for part in (tubes, lines):
         assert part.element.shape == part.position.shape == (part.mesh.n_points,)
 
 
-def test_lines_run_between_their_airways_ends_and_dots_sit_at_unit_centres():
+def test_lines_run_between_their_airways_ends():
     mesh = binary_tree(11)
     overview = build_overview(mesh, max_tubes=21)
-    lines, dots = overview.lines, overview.dots
+    lines = overview.lines
     airways = lines.element[::2]
     np.testing.assert_array_equal(lines.element[1::2], airways)
     np.testing.assert_array_equal(lines.position, np.tile([0.0, 1.0], airways.size))  # exactly 0 and 1
@@ -126,12 +128,6 @@ def test_lines_run_between_their_airways_ends_and_dots_sit_at_unit_centres():
     np.testing.assert_array_equal(lines.mesh.lines.reshape(-1, 3)[:, 1:], own_points)
     np.testing.assert_array_equal(lines.mesh.cell_data["element_index"], airways)
 
-    units = dots.element
-    np.testing.assert_array_equal(dots.mesh.points, unit_centres(overview.nodes, units))
-    np.testing.assert_array_equal(dots.position, 0.0)  # a terminal unit shows its entrance value
-    assert (dots.mesh.n_verts, dots.mesh.n_cells) == (units.size, units.size)
-    np.testing.assert_array_equal(dots.mesh.cell_data["element_index"], units)
-
 
 def test_point_budget():
     mesh = binary_tree(11)  # 2,047 airways and 1,024 terminal units
@@ -139,8 +135,8 @@ def test_point_budget():
     tubes = np.count_nonzero(overview.is_tube)
     spheres = np.count_nonzero(overview.is_tube[overview.nodes.owner])
     assert (tubes, spheres) == (OVERVIEW_TUBES, OVERVIEW_TUBES + 1)  # each tube's lower end, and the inlet
-    points = [part.mesh.n_points for part in (overview.tubes, overview.lines, overview.dots)]
-    assert points == [TUBE_POINTS * tubes + SPHERE_POINTS * spheres, 2 * (2047 - tubes), 1024]
+    points = [part.mesh.n_points for part in (overview.tubes, overview.lines)]
+    assert points == [TUBE_POINTS * tubes + SPHERE_POINTS * spheres, 2 * (2047 - tubes)]
 
 
 def test_empty_parts_are_none():
@@ -148,11 +144,8 @@ def test_empty_parts_are_none():
     assert is_large(mesh)
     overview = build_overview(mesh)
     assert overview.lines is None  # every airway is a tube
-    assert np.count_nonzero(overview.is_tube) == 1023 and overview.dots.mesh.n_points == 1536
+    assert np.count_nonzero(overview.is_tube) == 1023
     assert build_overview(mesh, max_tubes=0).tubes is None
-    without_units = binary_tree(11)
-    del without_units.cell_data["v0"]
-    assert build_overview(without_units).dots is None
 
 
 def large_scene() -> LungScene:
@@ -187,35 +180,41 @@ def value_arrays(scene: LungScene) -> list:
 
 
 def shapes(scene: LungScene) -> list:
-    """What the parts of the overview draw their values on, as vtk objects: points, normals and cells."""
+    """What the overview draws its values on, as vtk objects: the points, normals and cells of its parts,
+    and the points of the terminal units' spheres with the direction each lies in."""
     found = []
     for _, drawn, *_ in scene._painted:
         found += [drawn.GetPoints().GetData(), drawn.GetPointData().GetNormals()]
         found += [drawn.GetPolys(), drawn.GetLines(), drawn.GetVerts()]
-    return found
+    points = scene.spheres.points
+    return [*found, points.GetPoints().GetData(), points.GetPointData().GetArray(DIRECTION_ARRAY)]
 
 
 def test_the_overview_keeps_its_actors_through_every_coloring():
     scene = large_scene()
     assert scene.overview is not None and is_large(scene.mesh)
-    tubes, lines, dots = (actor for actor, *_ in scene._painted)
-    assert scene._actors == {"airways": [tubes, lines], "units": [dots]}  # the terminal units switch: the dots
+    tubes, lines = (actor for actor, *_ in scene._painted)
+    assert scene._actors == {"airways": [tubes, lines]}
     actors = list(scene.plotter.renderer.actors.values())
-    assert len(actors) == 4  # the three parts and the lung
+    assert len(actors) == 4 and scene.spheres.actor in actors  # the two parts, the terminal units' spheres, the lung
     kept = shapes(scene)
     assert kept[1] is not None  # the tubes' normals, for smooth shading
+    gray = np.asarray(pv.Color(NOT_DEFINED_COLOR).int_rgb, dtype=np.uint8)
     for name in ("radius", "lobe", "pressure (mean)", "Solid color", "generation", "pressure (mean)", "radius"):
         before = value_arrays(scene)
         legend = scene.show(name)
         assert all(a is b for a, b in zip(scene.plotter.renderer.actors.values(), actors, strict=True))
+        colors = scene.spheres.colors
         if name == "Solid color":
-            assert legend is None
+            assert legend is None  # no sizes to explain either: the scene has no expansion
             for actor, *_ in scene._painted:
                 assert not actor.mapper.scalar_visibility and actor.prop.color == SOLID_COLOR
+            np.testing.assert_array_equal(colors, np.tile(pv.Color(SOLID_COLOR).int_rgb, (len(colors), 1)))
             continue
         tables = [actor.mapper.lookup_table for actor, *_ in scene._painted]
-        assert tables[0] is tables[1] is tables[2]  # one lookup table for the three parts
-        assert legend.pop("note") == overview_note(scene.overview)  # what is drawn as lines and dots
+        assert tables[0] is tables[1]  # one lookup table for the two parts
+        assert legend.pop("note") == overview_note(scene.overview)  # what is drawn as lines
+        assert "size" not in legend
         field = scene.fields.get(name)
         if field is not None:
             assert field.log_from is None  # sizes that span less than LOG_SPAN: a linear scale
@@ -234,10 +233,17 @@ def test_the_overview_keeps_its_actors_through_every_coloring():
         assert tables[0].nan_color == NOT_DEFINED_COLOR
         for actor, *_ in scene._painted:
             assert actor.mapper.scalar_visibility and actor.mapper.scalar_range == reference.scalar_range
+        # the terminal units in the same colors: their values through the same lookup table
+        units = scene.spheres.elements
+        if field is not None:
+            values = drawn_values(field, 0, units, np.zeros(len(units)))  # a unit's entrance value
+        else:
+            values = np.where(spec.undefined, np.nan, spec.values)[units]
+        np.testing.assert_array_equal(colors, sphere_colors(tables[0], values, len(units)))
         # new arrays, which the browser gets anew; nothing else is new
         assert all(new is not old for new, old in zip(value_arrays(scene), before, strict=True))
         assert all(a is b for a, b in zip(shapes(scene), kept, strict=True))
-    assert np.isnan(dots.mapper.dataset.point_data[FIELD_ARRAY]).all()  # no radius on the terminal units
+    np.testing.assert_array_equal(scene.spheres.colors, np.tile(gray, (len(units), 1)))  # no radius on the units
 
 
 def test_the_overview_draws_a_quantity_from_its_first_end_to_its_last():
@@ -246,7 +252,9 @@ def test_the_overview_draws_a_quantity_from_its_first_end_to_its_last():
     assert scene.overview.is_tube[tube] and not scene.overview.is_tube[line] and scene.units[unit]
     scene.show("pressure (mean)")
     field = scene.fields["pressure (mean)"]
-    (_, tubes, *tube_points), (_, lines, line_element, _), (_, dots, dot_element, _) = scene._painted
+    (tube_actor, tubes, *tube_points), (_, lines, line_element, _) = scene._painted
+    spheres = scene.spheres
+    gray = np.asarray(pv.Color(NOT_DEFINED_COLOR).int_rgb, dtype=np.uint8)
     for step in (0, 2):
         before = value_arrays(scene)
         scene.paint(step)
@@ -255,13 +263,17 @@ def test_the_overview_draws_a_quantity_from_its_first_end_to_its_last():
         values = np.asarray(lines.point_data[FIELD_ARRAY])
         np.testing.assert_array_equal(values[0::2], start[line_element[0::2]])  # exactly p_1 at the first end
         np.testing.assert_array_equal(values[1::2], end[line_element[1::2]])  # and p_2 at the last one
-        np.testing.assert_array_equal(dots.point_data[FIELD_ARRAY], start[dot_element])  # a unit's entrance value
         np.testing.assert_array_equal(tubes.point_data[FIELD_ARRAY], end_field_values(field, step, *tube_points))
-        for drawn, element in ((tubes, tube_points[0]), (lines, line_element), (dots, dot_element)):
+        for drawn, element in ((tubes, tube_points[0]), (lines, line_element)):
             without = np.isin(element, WITHOUT_VALUES)
             assert without.any()
             assert np.isnan(drawn.point_data[FIELD_ARRAY][without]).all()  # drawn gray
             assert np.isfinite(drawn.point_data[FIELD_ARRAY][~without]).all()
+        # a terminal unit: the color of its entrance value, gray where it has none
+        table = tube_actor.mapper.lookup_table
+        np.testing.assert_array_equal(spheres.colors, sphere_colors(table, start[spheres.elements], len(spheres.elements)))
+        without = np.isin(spheres.elements, WITHOUT_VALUES)
+        assert without.any() and (spheres.colors[without] == gray).all()
 
 
 def test_a_large_tree_is_framed_without_the_lung():
@@ -273,7 +285,11 @@ def test_a_large_tree_is_framed_without_the_lung():
 
     scene = large_scene()
     overview = scene.overview
-    tree = pv.merge([part.mesh for part in (overview.tubes, overview.lines, overview.dots)]).bounds
+    largest = scene.spheres.largest  # the terminal units' spheres at their largest, on their airways' tips
+    centres = scene.spheres.tips + largest * scene.spheres.directions
+    spheres = np.column_stack([centres.min(axis=0) - largest, centres.max(axis=0) + largest])
+    boxes = np.array([np.reshape(overview.tubes.mesh.bounds, (3, 2)), np.reshape(overview.lines.mesh.bounds, (3, 2)), spheres])
+    tree = np.column_stack([boxes[:, :, 0].min(axis=0), boxes[:, :, 1].max(axis=0)]).ravel()
     centre, distance = framing(scene, tree)
     np.testing.assert_allclose(scene.plotter.camera.focal_point, centre, rtol=0, atol=1e-9)
     np.testing.assert_allclose(scene.plotter.camera.distance, distance, rtol=1e-9)
@@ -294,17 +310,21 @@ def test_a_large_tree_without_lines_and_a_small_one_as_an_overview():
     mesh = binary_tree(10, units=3)  # more than 2,000 elements, but only 1,023 airways: all of them tubes
     scene = LungScene(mesh)
     assert scene.overview.lines is None
-    tubes, dots = (actor for actor, *_ in scene._painted)
-    assert scene._actors == {"airways": [tubes], "units": [dots]}
+    (tubes,) = (actor for actor, *_ in scene._painted)
+    assert scene._actors == {"airways": [tubes]} and scene.spheres.elements.size == 1536
     assert scene.show("radius")["title"] == "radius"
     small = LungScene(binary_tree(4), overview=True)  # 15 airways, all of them tubes
-    assert small.overview.lines is None and len(small._painted) == 2
+    assert small.overview.lines is None and len(small._painted) == 1
     assert LungScene(binary_tree(4)).overview is None  # drawn whole by default
+    without_units = binary_tree(11)
+    del without_units.cell_data["v0"]
+    scene = LungScene(without_units)
+    assert scene.spheres is None and not scene.has_units and scene.overview is not None
 
 
-def test_the_legend_notes_what_the_overview_draws_as_lines_and_dots():
+def test_the_legend_notes_what_the_overview_draws_as_lines():
     scene = large_scene()
-    note = "Airways of radius under 0.06884 are drawn as lines, terminal units as dots."
+    note = "Airways of radius under 0.06884 are drawn as lines."
     assert scene.legend["note"] == note and scene.show("pressure (mean)")["note"] == note
     assert scene.show("Solid color") is None  # no legend, and so no note
     overview = scene.overview
@@ -314,13 +334,9 @@ def test_the_legend_notes_what_the_overview_draws_as_lines_and_dots():
 
     mesh = binary_tree(11)
     del mesh.cell_data["radius"]  # every airway equally thick: the tubes are the airways nearest the inlet
-    assert overview_note(build_overview(mesh)) == (
-        "Airways other than the 1,024 tubes are drawn as lines, terminal units as dots."
-    )
-    assert overview_note(build_overview(binary_tree(11), max_tubes=0)) == (
-        "All airways are drawn as lines, terminal units as dots."
-    )
-    assert overview_note(build_overview(binary_tree(10, units=3))) == "Terminal units are drawn as dots."  # no lines
+    assert overview_note(build_overview(mesh)) == "Airways other than the 1,024 tubes are drawn as lines."
+    assert overview_note(build_overview(binary_tree(11), max_tubes=0)) == "All airways are drawn as lines."
+    assert overview_note(build_overview(binary_tree(10, units=3))) is None  # no lines
     without_units = binary_tree(4)
     del without_units.cell_data["v0"]  # 23 airways; the 7 thickest are 0.512 and more, the next 0.49
     assert overview_note(build_overview(without_units, max_tubes=7)) == "Airways of radius under 0.512 are drawn as lines."

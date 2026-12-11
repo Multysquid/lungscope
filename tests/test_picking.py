@@ -7,7 +7,7 @@ import pyvista as pv
 from conftest import binary_tree
 
 from lungscope.views.geometry import SPHERE_SCALE
-from lungscope.views.overview import POINT_SIZE, build_overview
+from lungscope.views.overview import build_overview
 from lungscope.views.picking import (
     PICK_PIXELS,
     ElementPicker,
@@ -16,6 +16,7 @@ from lungscope.views.picking import (
     display_ray,
     pointer_view,
 )
+from lungscope.views.spheres import unit_anchors
 
 SIDE = 200  # pixels: the views of these tests are square
 DOWN = ([0.0, 0.0, 20.0], [0.0, 0.0, -20.0])  # a line of sight down the z axis
@@ -60,8 +61,8 @@ def test_tree_picker_takes_what_is_under_the_cursor():
     assert TreePicker(tubes=TUBE, lines=line(0.0, -3.0, 1)).pick(up) == 1  # seen from below
     beside = ([[[-5.0, 1.003, 0.0], [5.0, 1.003, 0.0]]], [1.0], [0])  # its side 0.3 px beside the line of sight
     assert TreePicker(tubes=beside, lines=line(0.004, -3.0, 1)).pick(down) == 1  # what is drawn there
-    dot = TreePicker(tubes=TUBE, dots=([[0.009, 0.0, 3.0]], [9]))  # 0.9 px off, in front: within the dot
-    assert dot.pick(down) == 9
+    unit = TreePicker(tubes=TUBE, units=([[0.009, 0.0, 3.0]], [0.05], [9]))  # a unit's sphere in front
+    assert unit.pick(down) == 9
     joint = TreePicker(tubes=TUBE, spheres=([[0.0, 0.0, 5.0]], [0.5], [7]))
     assert joint.pick(down) == 7  # a joint sphere belongs to the element that owns it
     tube = TreePicker(tubes=TUBE)
@@ -72,15 +73,15 @@ def test_tree_picker_takes_what_is_under_the_cursor():
     assert tube.pick(looking([0.0, 0.0, 20.0], [0.0, 0.0, 5.0])) is None  # it lies beyond the far end
 
 
-def test_tree_picker_takes_dots_and_lines_where_gl_draws_them():
+def test_tree_picker_takes_units_and_lines_where_they_are_drawn():
     down = looking(*DOWN)  # screen x runs along x, screen y against y
     behind = line(0.0, -3.0, 1)  # under the pointer, behind the rest
-    # a dot is a square POINT_SIZE pixels wide: 0.4 of that right of and below the pointer it covers the
-    # pointer's pixel, where a round dot as wide would leave the line behind it
-    off = 0.4 * POINT_SIZE * PIXEL
-    assert TreePicker(lines=behind, dots=([[off, -off, 3.0]], [9])).pick(down) == 9
-    beside = 0.55 * POINT_SIZE * PIXEL
-    assert TreePicker(lines=behind, dots=([[beside, 0.0, 3.0]], [9])).pick(down) == 1  # just beside it: not
+    # a terminal unit is a sphere: in front of the line where the line of sight passes through it, even
+    # near its rim; not just beside it, nor while it is drawn with radius 0 (hidden by the value window)
+    # (spheres 5 px in radius, their centres 4.95 and 5.09 px off the line of sight)
+    assert TreePicker(lines=behind, units=([[0.035, -0.035, 3.0]], [0.05], [9])).pick(down) == 9
+    assert TreePicker(lines=behind, units=([[0.036, -0.036, 3.0]], [0.05], [9])).pick(down) == 1
+    assert TreePicker(lines=behind, units=([[0.0, 0.0, 3.0]], [0.0], [9])).pick(down) == 1
     # a line is a band 1 px wide between its ends, without round caps: ending 0.3 px before the pointer, in
     # line with it, or beginning 0.3 px after it, it leaves the pointer's pixel to the tube behind
     for ends in ([[-1.0, 0.0, 3.0], [-0.003, 0.0, 3.0]], [[0.003, 0.0, 3.0], [1.0, 0.0, 3.0]]):
@@ -106,26 +107,27 @@ def test_view_point_cuts_segments_at_the_clipping_planes():
 
 def test_tree_picker_tolerance():
     assert PICK_PIXELS == 4
-    assert POINT_SIZE / 2 < 3  # the dots here, 3 px or more off the line of sight, are not under the pointer
     down = looking(*DOWN)
-    dot = TreePicker(dots=([[0.03, 0.0, 0.0]], [9]))  # 3 px beside the line of sight
-    assert dot.pick(down) == 9
-    assert dot.pick(down, reach=2) is None
-    assert dot.pick(down, ["airways"]) is None  # hidden terminal units are never picked
-    assert dot.pick(looking(*DOWN, scale=0.5)) is None  # the reach counts CSS pixels: here 3 px are 6 CSS px
-    under = TreePicker(lines=line(0.03, 0.0, 1), dots=([[0.0, 0.0, 0.0]], [9]))
+    small = [0.005, 0.005]  # spheres of terminal units, half a pixel in radius
+    unit = TreePicker(units=([[0.035, 0.0, 0.0]], small[:1], [9]))  # its rim 3 px beside the line of sight
+    assert unit.pick(down) == 9
+    assert unit.pick(down, reach=2) is None
+    assert unit.pick(down, ["airways"]) is None  # hidden terminal units are never picked
+    assert unit.pick(looking(*DOWN, scale=0.5)) is None  # the reach counts CSS pixels: here 3 px are 6 CSS px
+    under = TreePicker(lines=line(0.03, 0.0, 1), units=([[0.0, 0.0, 0.0]], small[:1], [9]))
     assert under.pick(down) == 9
     assert under.pick(down, ["airways"]) == 1  # the units hidden: the line 3 px away
     assert under.pick(looking(*DOWN, EXACT), ["airways"]) is None  # tiny pixels: only what the line of sight hits
     # the nearest within reach, then the front-most
-    assert TreePicker(dots=([[0.035, 0.0, 5.0], [0.03, 0.0, -5.0]], [12, 13])).pick(down) == 13
-    assert TreePicker(dots=([[0.03, 0.0, -5.0], [0.0, 0.03, 5.0]], [13, 12])).pick(down) == 12
-    # in perspective a pixel grows with the depth: of two dots as far off the line of sight, the far one
+    assert TreePicker(units=([[0.04, 0.0, 5.0], [0.035, 0.0, -5.0]], small, [12, 13])).pick(down) == 13
+    assert TreePicker(units=([[0.035, 0.0, -5.0], [0.0, 0.035, 5.0]], small, [13, 12])).pick(down) == 12
+    # in perspective a pixel grows with the depth: of two units as far off the line of sight, the far one
     # is fewer pixels off
     perspective = looking(*DOWN, 0.001, perspective=True)  # 0.001 per unit of depth from the camera at z = 21
-    dots = TreePicker(dots=([[0.0, 0.09, 10.0], [0.09, 0.0, -10.0]], [11, 10]))
-    assert dots.pick(perspective) == 10  # 2.9 px off at depth 31; the other 8.2 px off at depth 11
-    assert TreePicker(dots=([[0.0, 0.09, 10.0]], [11])).pick(perspective) is None
+    tiny = [1e-4, 1e-4]
+    units = TreePicker(units=([[0.0, 0.09, 10.0], [0.09, 0.0, -10.0]], tiny, [11, 10]))
+    assert units.pick(perspective) == 10  # 2.9 px off at depth 31; the other 8.2 px off at depth 11
+    assert TreePicker(units=([[0.0, 0.09, 10.0]], tiny[:1], [11])).pick(perspective) is None
 
 
 def test_tree_picker_counts_device_pixels():
@@ -194,8 +196,9 @@ def test_tree_picker_agrees_with_element_picker():
 
 def test_tree_picker_of_an_overview_without_lines():
     mesh = binary_tree(10, units=3)  # more than 2,000 elements, but every airway is a tube
-    # terminal units 1 long, so that their dots lie outside the joint spheres where they hang
-    ends = np.asarray(mesh.cell_connectivity).reshape(-1, 2)[np.asarray(mesh.cell_data["v0"]) > 0]
+    # terminal units 1 long, so that their spheres reach out of the joint spheres where they hang
+    is_unit = np.asarray(mesh.cell_data["v0"]) > 0
+    ends = np.asarray(mesh.cell_connectivity).reshape(-1, 2)[is_unit]
     points = np.array(mesh.points)
     along = points[ends[:, 1]] - points[ends[:, 0]]
     points[ends[:, 1]] = points[ends[:, 0]] + along / np.linalg.norm(along, axis=1)[:, None]
@@ -204,13 +207,21 @@ def test_tree_picker_of_an_overview_without_lines():
     assert overview.lines is None
     picker = TreePicker.of(overview)
     assert picker.pick(looking([-50.0, 0.0, -5.0], [50.0, 0.0, -5.0], EXACT)) == 0  # through the trachea
-    unit, tip = overview.dots.element[0], overview.dots.mesh.points[0]  # a dot at the free end of its unit
+    units = np.flatnonzero(is_unit)
+    tips, directions = unit_anchors(overview.nodes, units)  # where each unit's sphere hangs, and which way
+    radius = 0.3
+    centres = tips + radius * directions
+    picker.set_units(centres, np.full(units.size, radius), units)  # spheres 0.6 long, on their units
+    unit, tip, out = units[0], tips[0], directions[0]
     inner = overview.nodes.ends[unit, 0]
-    out = (tip - overview.nodes.positions[inner]) / np.linalg.norm(tip - overview.nodes.positions[inner])
-    view = looking(tip + out, tip - 2 * out, 0.001)  # seen from beyond the unit's tip, back along it
+    np.testing.assert_array_equal(tip, overview.nodes.positions[inner])  # it hangs on its airway's tip
+    far_side = tip + 2 * radius * out
+    view = looking(far_side + out, tip - 2 * out, 0.001)  # seen from beyond the unit's sphere, back along it
     assert picker.pick(view) == unit
     airway = overview.nodes.owner[inner]  # the airway the unit hangs on, and its joint sphere
     assert airway < 1023 and picker.pick(view, ["airways"]) == airway  # units hidden
+    picker.set_units(centres, np.zeros(units.size), units)  # all of them hidden by a value window
+    assert picker.pick(view) == airway
 
 
 def test_view_point_sight_matches_display_ray():

@@ -486,7 +486,7 @@ def build_viewer(server, scene: LungScene, title: str) -> SinglePageWithDrawerLa
         legend = scene.paint(time_index)
         if legend is not None:  # with the dynamic range or a value window, the legend follows the step
             state.legend = legend
-        if scene.changes_over_time:
+        if scene.changes_over_time or scene.sizes_over_time:  # the colors, or the terminal units' sizes
             scene.update_view()
         if state.pick_element is not None and not in_input_mode():
             update_popup()

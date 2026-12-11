@@ -32,6 +32,9 @@ actor is shown, the browser makes its mapper, lookup table and property with vtk
 the translucent lung turns opaque and white and hides the airways, until the page is reloaded.
 So after each description of the scene, what trame-vtk described of the hidden actors is
 forgotten (``remove_from_cache``).
+
+trame-vtk has no serializer for ``vtkGlyph3DMapper``, which draws the terminal units' spheres (see
+``spheres``); ``changes_only`` registers one (``glyph_mapper_serializer``), for vtk.js's glyph mapper.
 """
 
 import time
@@ -39,15 +42,23 @@ import time
 import pyvista as pv
 from trame_pyvista.ui import get_viewer
 from trame_vtk.modules.vtk.serializers import registry
-from trame_vtk.modules.vtk.serializers.cache import remove_from_cache
+from trame_vtk.modules.vtk.serializers.cache import cache_properties, remove_from_cache
 from trame_vtk.modules.vtk.serializers.helpers import (
     extract_required_fields,
     get_array_description,
 )
 from trame_vtk.modules.vtk.serializers.registry import class_name
-from trame_vtk.modules.vtk.serializers.utils import get_js_array_type, reference_id
+from trame_vtk.modules.vtk.serializers.utils import (
+    get_js_array_type,
+    reference_id,
+    wrap_id,
+)
 from trame_vtk.widgets.vtk.common import VtkRemoteLocalView
 from vtkmodules.vtkCommonCore import vtkCommand, vtkIdTypeArray
+from vtkmodules.vtkCommonDataModel import vtkDataObject
+from vtkmodules.vtkRenderingCore import vtkGlyph3DMapper
+
+from lungscope.views.spheres import browser_glyph
 
 DELTA_TOPIC = "trame.vtk.delta"  # what the browser's view subscribes to (trame-vtk 2.11)
 LOADING = 60.0  # s: how long a page that asked for its state counts as loading at most
@@ -63,7 +74,7 @@ def changes_only(plotter: pv.Plotter, server) -> None:
     for view in views:
         _publish_changes_only(view, loading)
     _full_scene_at_page_open(server, views, loading)
-    server.add_protocol_to_configure(_cache_exported_cells)  # after trame-vtk's, which set the serializers
+    server.add_protocol_to_configure(_register_serializers)  # after trame-vtk's, which set the serializers
 
 
 def _window_and_key(view: VtkRemoteLocalView):
@@ -209,5 +220,60 @@ def polydata_serializer(parent, dataset, dataset_id, context, _depth, requested_
     }
 
 
-def _cache_exported_cells(_protocol) -> None:
+# ------------------------------------------------------------------ spheres drawn by the GPU
+
+
+def glyph_mapper_serializer(parent, mapper, mapper_id, context, depth):
+    """A ``vtkGlyph3DMapper`` for vtk.js's glyph mapper, which draws a glyph at each of its points.
+
+    Its points go with all their point arrays (each glyph's scale, orientation and color), its glyph
+    with what a mesh goes with (its normals): the glyph the browser draws (``spheres.browser_glyph``),
+    which can be finer than the one the server draws. The colors are RGB per point, which the
+    browser draws as they are (the default color mode takes unsigned chars as colors), so no lookup
+    table goes along: vtk.js's glyph mapper would draw values that are not defined (NaN) in the
+    lowest color.
+    """
+    calls, dependencies = [], []
+    for port, name, fields in ((0, "points", ["*"]), (1, "glyph", None)):
+        data_id = f"{mapper_id}-{name}"
+        dataset = mapper.GetInputDataObject(0, 0) if port == 0 else browser_glyph(mapper)
+        data = polydata_serializer(mapper, dataset, data_id, context, depth + 1, requested_fields=fields)
+        if data is None:
+            return None
+        dependencies.append(data)
+        calls.append(["setInputData", [wrap_id(data_id), port]])
+    properties = {
+        "scalarVisibility": mapper.GetScalarVisibility(),
+        "scalarMode": mapper.GetScalarMode(),
+        "arrayAccessMode": mapper.GetArrayAccessMode(),
+        "colorByArrayName": mapper.GetArrayName(),
+        "colorMode": mapper.GetColorMode(),
+        "scaling": bool(mapper.GetScaling()),
+        "scaleMode": mapper.GetScaleMode(),
+        "scaleFactor": mapper.GetScaleFactor(),
+        "scaleArray": _array_name(mapper, vtkGlyph3DMapper.SCALE),
+        "orient": bool(mapper.GetOrient()),
+        "orientationMode": mapper.GetOrientationMode(),
+        "orientationArray": _array_name(mapper, vtkGlyph3DMapper.ORIENTATION),
+    }
+    return {
+        "parent": reference_id(parent),
+        "id": mapper_id,
+        "type": "vtkGlyph3DMapper",
+        "properties": cache_properties(mapper_id, context, properties),
+        "calls": calls,
+        "dependencies": dependencies,
+    }
+
+
+def _array_name(mapper, index: int) -> str | None:
+    """The name of the point array a glyph mapper takes as ``index`` (vtkGlyph3DMapper.SCALE, ...)."""
+    information = mapper.GetInputArrayInformation(index)
+    key = vtkDataObject.FIELD_NAME()
+    return information.Get(key) if information.Has(key) else None
+
+
+def _register_serializers(_protocol) -> None:
     registry.register_instance_serializer("vtkPolyData", polydata_serializer)
+    for name in ("vtkGlyph3DMapper", "vtkOpenGLGlyph3DMapper"):
+        registry.register_instance_serializer(name, glyph_mapper_serializer)
